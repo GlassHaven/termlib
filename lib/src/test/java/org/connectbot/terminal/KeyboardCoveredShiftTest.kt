@@ -183,4 +183,82 @@ class KeyboardCoveredShiftTest {
         assertEquals(RESIZE_DEBOUNCE_MS, resizeDebounceMs(reflowToKeyboard = false, growingRows = true))
         assertEquals(RESIZE_DEBOUNCE_MS, resizeDebounceMs(reflowToKeyboard = false, growingRows = false))
     }
+
+    // effectiveKeyboardCoveredShiftPx (#911): vertical scrolling while the
+    // keyboard is open tapers the upward render shift smoothly to 0 once
+    // scrollOffset moves past scrollbackMaxPx, making row 0 / the oldest
+    // scrollback rows reachable without dismissing the keyboard.
+
+    @Test
+    fun effectiveShift_keyboardHidden_alwaysZero() {
+        assertEquals(
+            0f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 0f, scrollOffsetPx = 0f, scrollbackMaxPx = 200f),
+            0f,
+        )
+        assertEquals(
+            0f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 0f, scrollOffsetPx = 200f, scrollbackMaxPx = 200f),
+            0f,
+        )
+    }
+
+    @Test
+    fun effectiveShift_noScrollback_pansSmoothlyFromBaseShiftToZero() {
+        // 30 lines on a 40-row screen with 160px keyboard shift and 0 scrollback lines.
+        assertEquals(
+            160f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 160f, scrollOffsetPx = 0f, scrollbackMaxPx = 0f),
+            0f,
+        )
+        assertEquals(
+            80f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 160f, scrollOffsetPx = 80f, scrollbackMaxPx = 0f),
+            0f,
+        )
+        assertEquals(
+            0f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 160f, scrollOffsetPx = 160f, scrollbackMaxPx = 0f),
+            0f,
+        )
+    }
+
+    @Test
+    fun effectiveShift_withScrollback_staysAtBaseUntilTopThenTapersToZero() {
+        // 100 scrollback lines (2000px) + 360px keyboard shift -> maxScroll = 2360px.
+        assertEquals(
+            360f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 360f, scrollOffsetPx = 0f, scrollbackMaxPx = 2000f),
+            0f,
+        )
+        assertEquals(
+            360f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 360f, scrollOffsetPx = 1000f, scrollbackMaxPx = 2000f),
+            0f,
+        )
+        assertEquals(
+            360f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 360f, scrollOffsetPx = 2000f, scrollbackMaxPx = 2000f),
+            0f,
+        )
+        assertEquals(
+            180f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 360f, scrollOffsetPx = 2180f, scrollbackMaxPx = 2000f),
+            0f,
+        )
+        assertEquals(
+            0f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 360f, scrollOffsetPx = 2360f, scrollbackMaxPx = 2000f),
+            0f,
+        )
+    }
+
+    @Test
+    fun effectiveShift_clampsAtZeroPastMaxScroll() {
+        assertEquals(
+            0f,
+            effectiveKeyboardCoveredShiftPx(baseShiftPx = 100f, scrollOffsetPx = 500f, scrollbackMaxPx = 200f),
+            0f,
+        )
+    }
 }

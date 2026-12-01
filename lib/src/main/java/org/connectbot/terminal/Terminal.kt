@@ -1061,8 +1061,15 @@ internal fun TerminalWithAccessibility(
 
     // Scroll animation state
     val scrollOffset = remember(terminalEmulator) { Animatable(0f) }
-    val maxScroll = remember(screenState.snapshot.scrollback.size, baseCharHeight) {
+    val scrollbackMaxPx = remember(screenState.snapshot.scrollback.size, baseCharHeight) {
         screenState.snapshot.scrollback.size * baseCharHeight
+    }
+    // Extra vertical pan distance while the soft keyboard covers the bottom of
+    // the un-reflowed grid (#911): lets swipes pan through the keyboard-shifted
+    // top rows even when scrollback is empty or already at the oldest line.
+    var keyboardShiftMaxPx by remember(terminalEmulator) { mutableFloatStateOf(0f) }
+    val maxScroll = remember(scrollbackMaxPx, keyboardShiftMaxPx) {
+        scrollbackMaxPx + keyboardShiftMaxPx
     }
 
     // #478: same trap as the char metrics above. The gesture handler is
@@ -1696,6 +1703,8 @@ internal fun TerminalWithAccessibility(
         LaunchedEffect(screenState.scrollbackPosition) {
             val targetOffset = screenState.scrollbackPosition * baseCharHeight
             if (!scrollOffset.isRunning &&
+                !touchScrollActive &&
+                scrollOffset.value <= scrollbackMaxPx &&
                 kotlin.math.abs(scrollOffset.value - targetOffset) >= baseCharHeight
             ) {
                 scrollOffset.snapTo(targetOffset)
@@ -1750,40 +1759,49 @@ internal fun TerminalWithAccessibility(
         // scrolled off the top. The render translate uses this and touch
         // hit-testing adds it back; 0 when the keyboard is hidden.
         // rememberUpdatedState so the gesture lambda reads the live value.
-        val keyboardCoveredPx by rememberUpdatedState(
+        val baseKeyboardShiftPx =
             if (reflowToKeyboard) {
                 // PTY reflowed to the keyboard-shrunk height (resize), so the
                 // content already fits above the keyboard — no render shift,
                 // and the top status row can't be pushed off the top.
                 0f
             } else {
-                run {
-                    val covered = (maxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
-                    // Bottom-most non-blank row — what the user expects pinned above
-                    // the keyboard. Scanned only when a shift might apply (keyboard
-                    // up, primary buffer, at the live bottom); 0 otherwise so the
-                    // common keyboard-down path skips the row sweep entirely.
-                    val lastContentRow =
-                        if (covered <= 0f || screenState.snapshot.altScreen ||
-                            screenState.scrollbackPosition != 0
-                        ) {
-                            screenState.snapshot.cursorRow
-                        } else {
-                            (screenState.snapshot.rows - 1 downTo 0)
-                                .firstOrNull { screenState.getVisibleLine(it).text.isNotBlank() }
-                                ?: screenState.snapshot.cursorRow
-                        }
-                    keyboardCoveredShiftPx(
-                        covered = covered,
-                        altScreen = screenState.snapshot.altScreen,
-                        scrollbackPosition = screenState.scrollbackPosition,
-                        cursorRow = screenState.snapshot.cursorRow,
-                        lastContentRow = lastContentRow,
-                        charHeight = baseCharHeight,
-                        availableHeight = availableHeight,
-                    )
-                }
-            },
+                val covered = (maxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
+                // Bottom-most non-blank row — what the user expects pinned above
+                // the keyboard. Scanned only when a shift might apply (keyboard
+                // up, primary buffer, at the live bottom); 0 otherwise so the
+                // common keyboard-down path skips the row sweep entirely.
+                val lastContentRow =
+                    if (covered <= 0f || screenState.snapshot.altScreen ||
+                        screenState.scrollbackPosition != 0
+                    ) {
+                        screenState.snapshot.cursorRow
+                    } else {
+                        (screenState.snapshot.rows - 1 downTo 0)
+                            .firstOrNull { screenState.getVisibleLine(it).text.isNotBlank() }
+                            ?: screenState.snapshot.cursorRow
+                    }
+                keyboardCoveredShiftPx(
+                    covered = covered,
+                    altScreen = screenState.snapshot.altScreen,
+                    scrollbackPosition = screenState.scrollbackPosition,
+                    cursorRow = screenState.snapshot.cursorRow,
+                    lastContentRow = lastContentRow,
+                    charHeight = baseCharHeight,
+                    availableHeight = availableHeight,
+                )
+            }
+        SideEffect {
+            if (keyboardShiftMaxPx != baseKeyboardShiftPx) {
+                keyboardShiftMaxPx = baseKeyboardShiftPx
+            }
+        }
+        val keyboardCoveredPx by rememberUpdatedState(
+            effectiveKeyboardCoveredShiftPx(
+                baseShiftPx = baseKeyboardShiftPx,
+                scrollOffsetPx = scrollOffset.value,
+                scrollbackMaxPx = scrollbackMaxPx,
+            ),
         )
 
         val handleClassifiedTwoFingerSwipe: (Float, Float, Float) -> Unit = { deltaY, x, y ->
@@ -3064,7 +3082,7 @@ internal fun TerminalWithAccessibility(
                                             // which causes garbled display during animations.
                                             val threshold = 2f * baseCharHeight
                                             scrollOffset.snapTo(targetValue.coerceIn(0f, maxScroll))
-                                            if (targetValue <= threshold) {
+                                            if (screenState.scrollbackPosition in 1..2 && targetValue <= threshold) {
                                                 screenState.scrollToBottom()
                                                 scrollOffset.snapTo(0f)
                                             }
@@ -4149,6 +4167,24 @@ internal fun keyboardCoveredShiftPx(
         val desired = ((anchorRow + 1) * charHeight) - availableHeight
         desired.coerceIn(0f, minOf(covered, cursorRow * charHeight))
     }
+}
+
+/**
+ * Effective upward render shift after subtracting any scroll-up overflow past
+ * the scrollback buffer ([scrollbackMaxPx]). While the keyboard covers the
+ * bottom of the un-reflowed grid, [scrollOffsetPx] ranges up to
+ * `scrollbackMaxPx + baseShiftPx`, letting vertical swipes taper the shift
+ * smoothly down to 0 so row 0 / the oldest scrollback lines are reachable
+ * without dismissing the soft keyboard (#911).
+ */
+internal fun effectiveKeyboardCoveredShiftPx(
+    baseShiftPx: Float,
+    scrollOffsetPx: Float,
+    scrollbackMaxPx: Float,
+): Float {
+    if (baseShiftPx <= 0f) return 0f
+    val overflowPx = (scrollOffsetPx - scrollbackMaxPx).coerceAtLeast(0f)
+    return (baseShiftPx - overflowPx).coerceAtLeast(0f)
 }
 
 /**
