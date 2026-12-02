@@ -8,7 +8,9 @@ package org.connectbot.terminal
 
 import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -642,5 +644,64 @@ class HavenUrlRegressionTest {
             plainWordState.getHyperlinkUrlAt(row = 0, col = 5, autoDetectUrls = true),
         )
         assertNull(plainWordState.getHyperlinkUrlAt(row = 1, col = 0, autoDetectUrls = true))
+    }
+
+    /**
+     * Haven #791 follow-up: visual underlines drawn by `Terminal.kt` must use the
+     * same multi-line URL spans as tap-to-open, so text after an explicit newline
+     * (such as `https://example.com\n/1` or `https://example.com\nfoo` or prose
+     * after a same-row URL) is NOT underlined while genuine wrapped URL tails ARE
+     * underlined.
+     */
+    @Test
+    fun `spec_visual_url_underline_matches_newline_link_boundaries`() {
+        fun isUnderlined(state: TerminalScreenState, row: Int, col: Int, autoDetect: Boolean = true): Boolean = isRenderedHyperlinkCell(
+            line = state.getVisibleLine(row),
+            col = col,
+            detectedUrlRow = state.getDetectedUrlRow(row, autoDetect),
+            autoDetectUrls = autoDetect,
+        )
+
+        // 1. Explicit newline before `/1`: row 0 URL underlined, row 1 `/1` NOT underlined.
+        val slashNextLine = screenState(80, "https://example.com", "/1")
+        assertTrue(isUnderlined(slashNextLine, row = 0, col = 0))
+        assertTrue(isUnderlined(slashNextLine, row = 0, col = 18))
+        assertFalse(isUnderlined(slashNextLine, row = 0, col = 19))
+        assertFalse(isUnderlined(slashNextLine, row = 1, col = 0))
+        assertFalse(isUnderlined(slashNextLine, row = 1, col = 1))
+
+        // 2. Trailing slash + newline + `/1`: row 1 `/1` NOT underlined.
+        val trailingSlash = screenState(80, "https://example.com/", "/1")
+        assertTrue(isUnderlined(trailingSlash, row = 0, col = 19))
+        assertFalse(isUnderlined(trailingSlash, row = 1, col = 0))
+        assertFalse(isUnderlined(trailingSlash, row = 1, col = 1))
+
+        // 3. Explicit newline before plain word `foo`: row 1 NOT underlined.
+        val plainNextLine = screenState(80, "https://example.com", "foo")
+        assertTrue(isUnderlined(plainNextLine, row = 0, col = 5))
+        assertFalse(isUnderlined(plainNextLine, row = 1, col = 0))
+
+        // 4. URL followed by prose on the same row: next row NOT underlined.
+        val proseAfterUrl = screenState(80, "Visit https://example.com today", "nextline")
+        assertFalse(isUnderlined(proseAfterUrl, row = 0, col = 0))
+        assertTrue(isUnderlined(proseAfterUrl, row = 0, col = 6))
+        assertTrue(isUnderlined(proseAfterUrl, row = 0, col = 24))
+        assertFalse(isUnderlined(proseAfterUrl, row = 0, col = 26))
+        assertFalse(isUnderlined(proseAfterUrl, row = 1, col = 0))
+
+        // 5. Genuine full-width wrapped URL: continuation tail IS underlined, trailing prose is NOT.
+        val row0 = "https://example.com/very/long/path/xxxx"
+        val row1 = "yyyy/zzzz trailing"
+        val wrapped = screenState(row0.length, row0, row1)
+        assertTrue(isUnderlined(wrapped, row = 0, col = 0))
+        assertTrue(isUnderlined(wrapped, row = 0, col = row0.length - 1))
+        assertTrue(isUnderlined(wrapped, row = 1, col = 0))
+        assertTrue(isUnderlined(wrapped, row = 1, col = 8))
+        assertFalse(isUnderlined(wrapped, row = 1, col = 9))
+        assertFalse(isUnderlined(wrapped, row = 1, col = 10))
+
+        // 6. autoDetectUrls = false suppresses all plain-text underlines (even on wrapped URLs).
+        assertFalse(isUnderlined(wrapped, row = 0, col = 5, autoDetect = false))
+        assertFalse(isUnderlined(wrapped, row = 1, col = 0, autoDetect = false))
     }
 }

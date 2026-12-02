@@ -187,6 +187,27 @@ internal class TerminalScreenState(
         }
     }
 
+    /**
+     * Return the cached auto-detected URL grid for visible [row] (one entry per column,
+     * non-null iff that cell belongs to an auto-detected single- or multi-line URL),
+     * or `null` when [autoDetectUrls] is disabled or [row] is out of bounds.
+     *
+     * Shares the exact [cachedUrlGrid] computed for [getHyperlinkUrlAt], so visual
+     * underlines stay aligned with tap-to-open link boundaries (Haven #791).
+     */
+    fun getDetectedUrlRow(row: Int, autoDetectUrls: Boolean): Array<String?>? {
+        if (!autoDetectUrls || row !in 0 until snapshot.rows) return null
+
+        if (snapshot.sequenceNumber != cachedSequenceNumber ||
+            scrollbackPosition != cachedScrollbackPosition ||
+            autoDetectUrls != cachedAutoDetect
+        ) {
+            rebuildUrlCache(autoDetect = true)
+        }
+
+        return if (row in cachedUrlGrid.indices) cachedUrlGrid[row] else null
+    }
+
     private fun rebuildUrlCache(autoDetect: Boolean) {
         cachedSequenceNumber = snapshot.sequenceNumber
         cachedScrollbackPosition = scrollbackPosition

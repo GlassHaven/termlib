@@ -3279,34 +3279,6 @@ internal fun TerminalWithAccessibility(
                     size = size,
                 )
 
-                // Precompute which rows are part of a multi-line URL group.
-                // A row is a URL continuation iff the previous row ends with a
-                // URL-safe character (after trimming terminal-width padding)
-                // AND this row begins with a URL-safe character **at column 0**
-                // — i.e. no leading whitespace. The "no leading whitespace"
-                // rule distinguishes a wrapped URL ("…/issu" + "es/78") from
-                // a URL followed by a new indented line of prose. Matches the
-                // same rule used for tap-to-open in
-                // [TerminalScreenState.getHyperlinkUrlAt]; without it, the
-                // visual underline would extend onto unrelated text.
-                val urlContinuationRows = mutableSetOf<Int>()
-                for (row in 1 until screenState.snapshot.rows) {
-                    val prev = screenState.getVisibleLine(row - 1).text.trimEnd()
-                    val curText = screenState.getVisibleLine(row).text
-                    if (prev.isNotEmpty() && curText.isNotEmpty() &&
-                        prev.last().isUrlSafe() &&
-                        curText[0] != ' ' && curText[0] != '\t' &&
-                        curText[0].isUrlSafe()
-                    ) {
-                        // Check that the chain traces back to a line with an actual URL
-                        if ((row - 1) in urlContinuationRows ||
-                            screenState.getVisibleLine(row - 1).autoDetectedUrls.isNotEmpty()
-                        ) {
-                            urlContinuationRows.add(row)
-                        }
-                    }
-                }
-
                 // Shift all drawn content up by the height the soft keyboard
                 // covers so the cursor row (bottom of the keyboard-independent
                 // grid) stays visible just above the keyboard. The background
@@ -3315,28 +3287,21 @@ internal fun TerminalWithAccessibility(
                 // back (see keyboardCoveredPx). 0 when the keyboard is hidden,
                 // so this is a no-op then. (#206)
                 translate(top = -keyboardCoveredPx) {
-                    // Draw each line
+                    // Draw each line. Visual URL underlines read the same
+                    // sequence-cached URL grid used by tap-to-open
+                    // ([TerminalScreenState.getDetectedUrlRow]) so text after an
+                    // explicit newline that does not continue the link is not
+                    // underlined (#791).
                     for (row in 0 until screenState.snapshot.rows) {
                         val line = screenState.getVisibleLine(row)
-                        // For URL continuation rows, compute where the URL-safe
-                        // prefix ends: skip leading spaces, then find the first
-                        // space after URL-safe content.
-                        val urlEndCol = if (row in urlContinuationRows) {
-                            val cells = line.cells
-                            var i = 0
-                            // Skip leading spaces (left margin padding)
-                            while (i < cells.size && cells[i].char == ' ') i++
-                            // Advance through URL-safe characters
-                            while (i < cells.size && cells[i].char.isUrlSafe()) i++
-                            i
-                        } else {
-                            0
-                        }
+                        val detectedUrlRow = screenState.getDetectedUrlRow(
+                            row = row,
+                            autoDetectUrls = terminalEmulator.autoDetectUrls,
+                        )
                         drawLine(
                             line = line,
                             row = row,
-                            isUrlContinuation = row in urlContinuationRows,
-                            urlContinuationEndCol = urlEndCol,
+                            detectedUrlRow = detectedUrlRow,
                             charWidth = baseCharWidth,
                             charHeight = baseCharHeight,
                             charBaseline = baseCharBaseline,
@@ -3768,11 +3733,18 @@ internal fun TerminalWithAccessibility(
 /**
  * Draw a single terminal line.
  */
+internal fun isRenderedHyperlinkCell(
+    line: TerminalLine,
+    col: Int,
+    detectedUrlRow: Array<String?>?,
+    autoDetectUrls: Boolean,
+): Boolean = line.getHyperlinkUrlAt(col, autoDetectUrls = detectedUrlRow == null && autoDetectUrls) != null ||
+    (detectedUrlRow != null && col in detectedUrlRow.indices && detectedUrlRow[col] != null)
+
 private fun DrawScope.drawLine(
     line: TerminalLine,
     row: Int,
-    isUrlContinuation: Boolean = false,
-    urlContinuationEndCol: Int = 0,
+    detectedUrlRow: Array<String?>? = null,
     charWidth: Float,
     charHeight: Float,
     charBaseline: Float,
@@ -3838,12 +3810,13 @@ private fun DrawScope.drawLine(
         // Check if this cell is selected
         val isSelected = selectionManager.isCellSelected(row, col, line)
 
-        // Check if this cell is part of a hyperlink.
-        // For URL continuation rows, only underline the leading URL-safe
-        // prefix (spaces are allowed at the left/right terminal margins
-        // where wrapping occurs, but a mid-line space ends the URL).
-        val isHyperlink = line.getHyperlinkUrlAt(col, autoDetectUrls) != null ||
-            (isUrlContinuation && col < urlContinuationEndCol)
+        // Check if this cell is part of a hyperlink (OSC 8 or cached detected URL span).
+        val isHyperlink = isRenderedHyperlinkCell(
+            line = line,
+            col = col,
+            detectedUrlRow = detectedUrlRow,
+            autoDetectUrls = autoDetectUrls,
+        )
 
         // Determine colors (handle reverse video and selection)
         val baseFgColor = if (cell.reverse) cell.bgColor else cell.fgColor
@@ -4453,9 +4426,11 @@ private fun MagnifyingGlass(
                     for (rowOffset in -MAGNIFIER_ROW_RANGE..MAGNIFIER_ROW_RANGE) {
                         val row = (centerRow + rowOffset).coerceIn(0, screenState.snapshot.rows - 1)
                         val line = screenState.getVisibleLine(row)
+                        val detectedUrlRow = screenState.getDetectedUrlRow(row, autoDetectUrls)
                         drawLine(
                             line = line,
                             row = row,
+                            detectedUrlRow = detectedUrlRow,
                             charWidth = baseCharWidth,
                             charHeight = baseCharHeight,
                             charBaseline = baseCharBaseline,
