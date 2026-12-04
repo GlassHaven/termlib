@@ -128,6 +128,7 @@ struct VTermState
     unsigned int leftrightmargin:1;
     unsigned int bracketpaste:1;
     unsigned int report_focus:1;
+    unsigned int sync_update:1;
     unsigned int ambiwidth:1;
   } mode;
 

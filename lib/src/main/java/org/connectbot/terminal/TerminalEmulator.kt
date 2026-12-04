@@ -20,6 +20,7 @@ import android.icu.lang.UCharacter
 import android.icu.lang.UProperty
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Choreographer
 import androidx.annotation.VisibleForTesting
 import androidx.compose.ui.graphics.Color
@@ -737,6 +738,50 @@ internal class TerminalEmulatorImpl(
     // primary buffer keeps the keyboard-independent #206 sizing.
     private var altScreenActive = false
 
+    // DEC private mode 2026 synchronized update state: holds snapshot emission
+    // between CSI ? 2026 h and CSI ? 2026 l (bounded by SYNC_UPDATE_TIMEOUT_MS)
+    // so full-screen / transcript redraws retain the cached snapshot instead of
+    // painting intermediate scroll states.
+    private var synchronizedUpdateActive = false
+    private val syncTimeoutRunnable = Runnable {
+        val shouldFlush = synchronized(damageLock) {
+            if (!synchronizedUpdateActive) {
+                false
+            } else {
+                synchronizedUpdateActive = false
+                true
+            }
+        }
+        if (shouldFlush) {
+            processPendingUpdates()
+        }
+    }
+
+    // Post-resize alt-screen stream coalescing: when an alternate-screen
+    // multiplexer (tmux/screen) receives SIGWINCH over SSH/VPN, the inner pane
+    // app may stream hundreds of scrolled chunks before settling on the final
+    // viewport. Coalesce consecutive incoming chunks into a quiet-window flush
+    // (bounded by ALT_RESIZE_MAX_HOLD_MS) so the cached screen does not
+    // frantically repaint every intermediate scroll step.
+    private var altResizeBurstListenUntilMs = 0L
+    private var altResizeHoldStartMs = 0L
+    private var altResizeCoalescingActive = false
+    private val altResizeSettleRunnable = Runnable {
+        val shouldFlush = synchronized(damageLock) {
+            if (!altResizeCoalescingActive) {
+                false
+            } else {
+                altResizeCoalescingActive = false
+                altResizeHoldStartMs = 0L
+                altResizeBurstListenUntilMs = 0L
+                true
+            }
+        }
+        if (shouldFlush) {
+            processPendingUpdates()
+        }
+    }
+
     // Terminal properties
     private var terminalTitleText = ""
 
@@ -852,13 +897,43 @@ internal class TerminalEmulatorImpl(
     /**
      * Write data to the terminal (from PTY/transport).
      */
-    override fun writeInput(data: ByteArray, offset: Int, length: Int) = whenOpen("writeInput") { terminalNative.writeInput(data, offset, length) }
+    override fun writeInput(data: ByteArray, offset: Int, length: Int) {
+        if (length > 0) noteAltResizeInputBurst()
+        whenOpen("writeInput") { terminalNative.writeInput(data, offset, length) }
+    }
 
     /**
      * Write data to the terminal using ByteBuffer (more efficient for large data).
      */
     override fun writeInput(buffer: ByteBuffer, length: Int) {
+        if (length > 0) noteAltResizeInputBurst()
         whenOpen("writeInput") { terminalNative.writeInput(buffer, length) }
+    }
+
+    private fun noteAltResizeInputBurst() {
+        var flushCapHit = false
+        synchronized(damageLock) {
+            if (!altScreenActive) return
+            val now = SystemClock.uptimeMillis()
+            if (!altResizeCoalescingActive && now > altResizeBurstListenUntilMs) return
+            if (!altResizeCoalescingActive) {
+                altResizeCoalescingActive = true
+                altResizeHoldStartMs = now
+            }
+            altResizeBurstListenUntilMs = now + ALT_RESIZE_QUIET_MS
+            if (now - altResizeHoldStartMs >= ALT_RESIZE_MAX_HOLD_MS) {
+                altResizeCoalescingActive = false
+                altResizeHoldStartMs = now
+                handler.removeCallbacks(altResizeSettleRunnable)
+                flushCapHit = true
+            } else {
+                handler.removeCallbacks(altResizeSettleRunnable)
+                handler.postDelayed(altResizeSettleRunnable, ALT_RESIZE_QUIET_MS)
+            }
+        }
+        if (flushCapHit) {
+            handler.post { processScheduledPendingUpdates() }
+        }
     }
 
     /**
@@ -886,6 +961,9 @@ internal class TerminalEmulatorImpl(
             rows = newRows
             cols = newCols
             resizeGeneration++
+            if (altScreenActive && (newRows != oldRows || newCols != oldCols)) {
+                altResizeBurstListenUntilMs = SystemClock.uptimeMillis() + ALT_RESIZE_LISTEN_WINDOW_MS
+            }
             val currentDefaultFg = currentDefaultForeground
             val currentDefaultBg = currentDefaultBackground
             imageStore.rows = newRows
@@ -897,16 +975,18 @@ internal class TerminalEmulatorImpl(
                         // Width unchanged (rows-only resize — height/keyboard/split changes):
                         // the old cells are still valid for this width, so keep the REAL
                         // content until invalidateDisplay()'s damage re-pull refreshes it.
-                        // Blanking here let buildSnapshot() emit an all-empty screen in the
-                        // resize→re-pull window — a source of the intermittent "terminal
-                        // goes blank" (#272/#264 family). No regression: identical width =
-                        // identical cell layout, and the re-pull overwrites it momentarily.
                         oldLines[row]
                     } else {
-                        // Width changed (rotation): a reflow is needed, so keep only the
-                        // semantic segments and let the re-pull rebuild the cells, as before.
-                        TerminalLine.empty(row, newCols, currentDefaultFg, currentDefaultBg)
-                            .copy(semanticSegments = oldLines[row].semanticSegments)
+                        // Width changed (pinch-zoom / rotation): clip or pad the cached
+                        // cells to newCols so the screen retains its last visible content
+                        // instead of flashing blank while the reflowed redraw arrives.
+                        adaptCachedLineToCols(
+                            oldLine = oldLines[row],
+                            row = row,
+                            newCols = newCols,
+                            defaultFg = currentDefaultFg,
+                            defaultBg = currentDefaultBg,
+                        )
                     }
                 } else {
                     TerminalLine.empty(row, newCols, currentDefaultFg, currentDefaultBg)
@@ -1167,10 +1247,29 @@ internal class TerminalEmulatorImpl(
                         3 -> {
                             imageStore.switchScreen(value.value)
                             altScreenActive = value.value
+                            if (!value.value) {
+                                altResizeCoalescingActive = false
+                                altResizeHoldStartMs = 0L
+                                altResizeBurstListenUntilMs = 0L
+                                handler.removeCallbacks(altResizeSettleRunnable)
+                            }
                             propertyChanged = true
                             if (!value.value) {
                                 pendingDamageRegions.clear()
                                 addDamageRegion(0, rows, 0, cols)
+                            }
+                        }
+
+                        // Property 10 is VTERM_PROP_SYNCUPDATE (DEC private mode 2026)
+                        10 -> {
+                            if (value.value) {
+                                synchronizedUpdateActive = true
+                                handler.removeCallbacks(syncTimeoutRunnable)
+                                handler.postDelayed(syncTimeoutRunnable, SYNC_UPDATE_TIMEOUT_MS)
+                            } else {
+                                synchronizedUpdateActive = false
+                                handler.removeCallbacks(syncTimeoutRunnable)
+                                propertyChanged = true
                             }
                         }
                     }
@@ -1669,17 +1768,85 @@ internal class TerminalEmulatorImpl(
     // Internal snapshot building
     // ================================================================================
 
+    @VisibleForTesting
+    internal fun currentLineTextForTesting(row: Int): String = synchronized(damageLock) {
+        currentLines.getOrNull(row)?.text ?: ""
+    }
+
+    private fun adaptCachedLineToCols(
+        oldLine: TerminalLine,
+        row: Int,
+        newCols: Int,
+        defaultFg: Color,
+        defaultBg: Color,
+    ): TerminalLine {
+        if (newCols <= 0) {
+            return TerminalLine.empty(row, 0, defaultFg, defaultBg)
+        }
+        val adaptedCells = ArrayList<TerminalLine.Cell>(newCols)
+        var usedCols = 0
+        for (cell in oldLine.cells) {
+            val w = cell.width.coerceIn(1, 2)
+            if (usedCols + w > newCols) break
+            adaptedCells.add(cell)
+            usedCols += w
+        }
+        while (usedCols < newCols) {
+            adaptedCells.add(
+                TerminalLine.Cell(
+                    char = ' ',
+                    fgColor = defaultFg,
+                    bgColor = defaultBg,
+                ),
+            )
+            usedCols++
+        }
+        val clampedSegments = oldLine.semanticSegments.mapNotNull { seg ->
+            val s = seg.startCol.coerceIn(0, adaptedCells.size)
+            val e = seg.endCol.coerceIn(s, adaptedCells.size)
+            if (e > s || (seg.startCol == seg.endCol && s <= adaptedCells.size)) {
+                seg.copy(startCol = s, endCol = e)
+            } else {
+                null
+            }
+        }
+        return TerminalLine(
+            row = row,
+            cells = adaptedCells,
+            softWrapped = oldLine.softWrapped,
+            semanticSegments = clampedSegments,
+        )
+    }
+
     /**
      * Process pending updates and emit new snapshot.
      * This runs on the Handler thread, NOT in the JNI callback.
      */
     @VisibleForTesting
     fun processPendingUpdates() {
+        synchronized(damageLock) {
+            if (synchronizedUpdateActive) return
+            if (altResizeCoalescingActive) {
+                altResizeCoalescingActive = false
+                altResizeHoldStartMs = 0L
+                handler.removeCallbacks(altResizeSettleRunnable)
+            }
+        }
         // A frame callback posted before close() still fires: Choreographer
         // callbacks are not in the Handler queue that close() drains, and no
         // reference is kept to remove them with. The rebuild below reads cells
         // out of the native terminal, so this guard is what stops it reading a
         // terminal that has been freed.
+        whenOpen("processPendingUpdates") { processPendingUpdatesInner() }
+    }
+
+    private fun processScheduledPendingUpdates() {
+        synchronized(damageLock) {
+            if (synchronizedUpdateActive || altResizeCoalescingActive) {
+                damagePosted = false
+                return
+            }
+        }
         whenOpen("processPendingUpdates") { processPendingUpdatesInner() }
     }
 
@@ -2295,17 +2462,18 @@ internal class TerminalEmulatorImpl(
      * MUST be called with damageLock held.
      */
     private fun requestProcessPendingUpdatesLocked() {
+        if (synchronizedUpdateActive || altResizeCoalescingActive) return
         if (damagePosted) return
         damagePosted = true
         if (looper == Looper.getMainLooper()) {
             handler.post {
                 Choreographer.getInstance().postFrameCallback {
-                    processPendingUpdates()
+                    processScheduledPendingUpdates()
                 }
             }
         } else {
             handler.post {
-                processPendingUpdates()
+                processScheduledPendingUpdates()
             }
         }
     }
@@ -2432,6 +2600,10 @@ internal class TerminalEmulatorImpl(
 
     companion object {
         private const val MAX_URL_SCAN_CONTINUATION_ROWS = 6
+        private const val SYNC_UPDATE_TIMEOUT_MS = 250L
+        private const val ALT_RESIZE_LISTEN_WINDOW_MS = 2_500L
+        private const val ALT_RESIZE_QUIET_MS = 90L
+        private const val ALT_RESIZE_MAX_HOLD_MS = 1_200L
         private val EMPTY_INT_ARRAY = IntArray(0)
     }
 }

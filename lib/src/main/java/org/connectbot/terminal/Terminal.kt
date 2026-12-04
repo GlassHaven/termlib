@@ -668,6 +668,12 @@ fun Terminal(
      * shell: keep the no-resize render-shift.
      */
     reflowOnKeyboard: Boolean = false,
+    /**
+     * When false, even alternate-screen apps (tmux/vim/less) keep the
+     * keyboard-hidden row count across soft-keyboard toggles and shift the
+     * rendered canvas upward instead of sending SIGWINCH.
+     */
+    allowAltScreenKeyboardReflow: Boolean = true,
 ) {
     if (LocalInspectionMode.current) {
         TerminalPreview(modifier, backgroundColor, foregroundColor)
@@ -727,6 +733,7 @@ fun Terminal(
         tapToPositionCursorOnPrompt = tapToPositionCursorOnPrompt,
         onGestureInjectorReady = onGestureInjectorReady,
         reflowOnKeyboard = reflowOnKeyboard,
+        allowAltScreenKeyboardReflow = allowAltScreenKeyboardReflow,
         mouseModeActive = mouseModeActive,
     )
 }
@@ -778,6 +785,7 @@ internal fun TerminalWithAccessibility(
     onGestureInjectorReady: ((GestureInjector) -> Unit)? = null,
     tapToPositionCursorOnPrompt: Boolean = false,
     reflowOnKeyboard: Boolean = false,
+    allowAltScreenKeyboardReflow: Boolean = true,
     mouseModeActive: Boolean = false,
 ) {
     if (terminalEmulator !is TerminalEmulatorImpl) {
@@ -842,6 +850,10 @@ internal fun TerminalWithAccessibility(
     // initialFontSize LaunchedEffect overwriting it before the preference
     // round-trips back.
     var fontSetByPinch by remember(terminalEmulator) { mutableStateOf(false) }
+    // True while fingers are actively pinching to zoom. Holds PTY/emulator
+    // resize until finger-up so mid-pinch pauses do not fire multiple SIGWINCH
+    // redraws while the cached snapshot scales live at display refresh rate.
+    var pinchZoomActive by remember(terminalEmulator) { mutableStateOf(false) }
 
     // Magnifying glass state
     var showMagnifier by remember(terminalEmulator) { mutableStateOf(false) }
@@ -1543,15 +1555,28 @@ internal fun TerminalWithAccessibility(
         val reflowToKeyboard = shouldReflowToKeyboard(
             altScreen = screenState.snapshot.altScreen,
             reflowOnKeyboard = reflowOnKeyboard,
+            allowAltScreenReflow = allowAltScreenKeyboardReflow,
         )
         val sizingHeight = if (reflowToKeyboard) availableHeight else maxAvailableHeight
 
         // Resize terminal when the sizing dimensions change. On the primary
         // buffer a soft-keyboard toggle leaves the row count unchanged (#206);
-        // on the alternate buffer it follows the visible height.
+        // on the alternate buffer it follows the visible height unless
+        // allowAltScreenKeyboardReflow is false.
         val windowInfo = LocalWindowInfo.current
-        LaunchedEffect(terminalEmulator, availableWidth, sizingHeight, forcedSize, baseCharWidth, baseCharHeight) {
+        LaunchedEffect(
+            terminalEmulator,
+            availableWidth,
+            sizingHeight,
+            forcedSize,
+            baseCharWidth,
+            baseCharHeight,
+            pinchZoomActive,
+        ) {
             if (availableWidth == 0 || sizingHeight == 0 || baseCharWidth <= 0f || baseCharHeight <= 0f) {
+                return@LaunchedEffect
+            }
+            if (shouldDeferResizeForGesture(pinchZoomActive)) {
                 return@LaunchedEffect
             }
 
@@ -1771,8 +1796,9 @@ internal fun TerminalWithAccessibility(
                 // the keyboard. Scanned only when a shift might apply (keyboard
                 // up, primary buffer, at the live bottom); 0 otherwise so the
                 // common keyboard-down path skips the row sweep entirely.
+                val allowAltShift = !allowAltScreenKeyboardReflow
                 val lastContentRow =
-                    if (covered <= 0f || screenState.snapshot.altScreen ||
+                    if (covered <= 0f || (screenState.snapshot.altScreen && !allowAltShift) ||
                         screenState.scrollbackPosition != 0
                     ) {
                         screenState.snapshot.cursorRow
@@ -1789,6 +1815,7 @@ internal fun TerminalWithAccessibility(
                     lastContentRow = lastContentRow,
                     charHeight = baseCharHeight,
                     availableHeight = availableHeight,
+                    allowAltScreenShift = allowAltShift,
                 )
             }
         SideEffect {
@@ -2417,6 +2444,7 @@ internal fun TerminalWithAccessibility(
                                                     kotlin.math.abs(1f - cumulativeZoom) > zoomDecide -> {
                                                         mode = 1
                                                         gestureType = GestureType.Zoom
+                                                        pinchZoomActive = true
                                                     }
 
                                                     kotlin.math.abs(decideAccumY) > panDecidePx -> {
@@ -2451,6 +2479,7 @@ internal fun TerminalWithAccessibility(
                                     }
                                 } finally {
                                     touchScrollActive = false
+                                    pinchZoomActive = false
                                 }
 
                                 if (mode == 1) {
@@ -4027,7 +4056,13 @@ internal fun edgeScrollRowsPerTick(
  * to this one Boolean. A plain line-mode shell passes false, so a keyboard
  * toggle keeps the no-resize render-shift and never SIGWINCHes the shell.
  */
-internal fun shouldReflowToKeyboard(altScreen: Boolean, reflowOnKeyboard: Boolean): Boolean = altScreen || reflowOnKeyboard
+internal fun shouldReflowToKeyboard(
+    altScreen: Boolean,
+    reflowOnKeyboard: Boolean,
+    allowAltScreenReflow: Boolean = true,
+): Boolean = (altScreen && allowAltScreenReflow) || reflowOnKeyboard
+
+internal fun shouldDeferResizeForGesture(pinchZoomActive: Boolean): Boolean = pinchZoomActive
 
 /** Debounce for a shrink, a width change, or any primary-buffer resize. */
 internal const val RESIZE_DEBOUNCE_MS = 80L
@@ -4128,10 +4163,11 @@ internal fun keyboardCoveredShiftPx(
     lastContentRow: Int,
     charHeight: Float,
     availableHeight: Int,
+    allowAltScreenShift: Boolean = false,
 ): Float = when {
     covered <= 0f -> 0f
 
-    altScreen -> 0f
+    altScreen && !allowAltScreenShift -> 0f
 
     scrollbackPosition != 0 -> covered
 

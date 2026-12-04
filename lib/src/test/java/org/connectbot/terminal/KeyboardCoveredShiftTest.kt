@@ -134,11 +134,43 @@ class KeyboardCoveredShiftTest {
     // a keyboard toggle. The reflow path skips the shift above entirely.
 
     @Test
-    fun reflow_altScreenAlwaysReflows() {
-        // vim/less/htop and tmux-on-alt: the alt buffer reflows regardless of
-        // the host hint.
+    fun reflow_altScreenAlwaysReflowsByDefault() {
+        // vim/less/htop and tmux-on-alt: the alt buffer reflows by default,
+        // unless allowAltScreenReflow is explicitly disabled ("Never" mode).
         assertEquals(true, shouldReflowToKeyboard(altScreen = true, reflowOnKeyboard = false))
         assertEquals(true, shouldReflowToKeyboard(altScreen = true, reflowOnKeyboard = true))
+        assertEquals(
+            false,
+            shouldReflowToKeyboard(altScreen = true, reflowOnKeyboard = false, allowAltScreenReflow = false),
+        )
+    }
+
+    @Test
+    fun shift_altScreenShiftsWhenKeyboardReflowDisabled() {
+        // When the user disables keyboard reflow even for alt-screen/tmux
+        // (allowAltScreenShift = true), keyboardCoveredShiftPx shifts the
+        // viewport upward so the bottom tmux status bar + prompt stay visible
+        // above the soft keyboard with zero SIGWINCH.
+        assertEquals(
+            100f,
+            keyboardCoveredShiftPx(
+                covered = 100f,
+                altScreen = true,
+                scrollbackPosition = 0,
+                cursorRow = 48,
+                lastContentRow = 52,
+                charHeight = ch,
+                availableHeight = 960,
+                allowAltScreenShift = true,
+            ),
+            0f,
+        )
+    }
+
+    @Test
+    fun gesture_pinchZoomDefersResizeUntilFingerUp() {
+        assertEquals(true, shouldDeferResizeForGesture(pinchZoomActive = true))
+        assertEquals(false, shouldDeferResizeForGesture(pinchZoomActive = false))
     }
 
     @Test
