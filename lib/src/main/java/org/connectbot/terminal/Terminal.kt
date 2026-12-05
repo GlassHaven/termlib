@@ -1004,7 +1004,7 @@ internal fun TerminalWithAccessibility(
         TextPaint().apply {
             this.typeface = typeface
             textSize = with(density) { calculatedFontSize.toPx() }
-            isAntiAlias = true
+            configureTerminalTextPaint(this)
         }
     }
 
@@ -3833,70 +3833,225 @@ private fun DrawScope.drawLine(
     }
 
     // Text
-    line.cells.forEachIndexed { col, cell ->
-        val cellWidth = charWidth * cell.width
+    drawTerminalLineText(
+        canvas = drawContext.canvas.nativeCanvas,
+        line = line,
+        row = row,
+        cellLeft = cellLeft,
+        detectedUrlRow = detectedUrlRow,
+        charWidth = charWidth,
+        baselineY = y + charBaseline,
+        textPaint = textPaint,
+        selectionManager = selectionManager,
+        autoDetectUrls = autoDetectUrls,
+        selectionForegroundColor = selectionForegroundColor,
+    ) { underlineStyle, x, cellWidth, fgColor ->
+        if (underlineStyle == 2) {
+            drawDoubleUnderline(
+                x = x,
+                y = y + charBaseline,
+                width = cellWidth,
+                color = fgColor,
+            )
+        } else if (underlineStyle == 3) {
+            drawCurlyUnderline(
+                x = x,
+                y = y + charBaseline,
+                width = cellWidth,
+                charWidth = charWidth,
+                color = fgColor,
+            )
+        }
+    }
 
-        // Check if this cell is selected
-        val isSelected = selectionManager.isCellSelected(row, col, line)
+    // Inline images drawn above the text pass
+    line.images.filter { it.z >= 0 }.forEach { it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight) }
+}
 
-        // Check if this cell is part of a hyperlink (OSC 8 or cached detected URL span).
+internal const val TERMINAL_FONT_FEATURE_SETTINGS = "\"calt\" 1, \"liga\" 1, \"clig\" 1"
+
+internal fun configureTerminalTextPaint(textPaint: TextPaint) {
+    textPaint.isAntiAlias = true
+    textPaint.isSubpixelText = true
+    textPaint.fontFeatureSettings = TERMINAL_FONT_FEATURE_SETTINGS
+}
+
+/**
+ * Classify whether [cell] ([text] != null) can join a multi-cell HarfBuzz shaping
+ * run (#853), returning `0` when the cell must be drawn standalone at its own
+ * column origin (wide cells, box-drawing/block/Braille elements, Nerd Font PUA
+ * icons, and emoji/pictographs) or a positive script-bucket ID so fallback glyphs
+ * from another script do not break ASCII/Latin operator ligatures.
+ */
+internal fun terminalShapingGroup(cell: TerminalLine.Cell, text: String): Int {
+    if (cell.width != 1) return 0
+    val cp = text.codePointAt(0)
+    return when {
+        cp in 0x2500..0x28FF -> 0
+
+        // Box drawing, block elements, geometric shapes, symbols, dingbats, Braille
+        cp in 0xE000..0xF8FF -> 0
+
+        // BMP Private Use Area (Powerline / Nerd Fonts)
+        cp >= 0x1F000 -> 0
+
+        // Emoji, pictographs, and Supplementary Private Use Area-A/B
+        cp in 0x0021..0x036F || cp in 0x1E00..0x1EFF || cp in 0x2010..0x22FF -> 1
+
+        // ASCII, Latin, combining marks, punctuation, arrows, math
+        cp in 0x0370..0x03FF || cp in 0x1F00..0x1FFF -> 2
+
+        // Greek
+        cp in 0x0400..0x052F -> 3
+
+        // Cyrillic
+        else -> 4 // Other BMP scripts (still verified by the monospace advance guard)
+    }
+}
+
+internal fun drawTerminalLineText(
+    canvas: android.graphics.Canvas,
+    line: TerminalLine,
+    row: Int,
+    cellLeft: FloatArray,
+    detectedUrlRow: Array<String?>?,
+    charWidth: Float,
+    baselineY: Float,
+    textPaint: TextPaint,
+    selectionManager: SelectionManager?,
+    autoDetectUrls: Boolean,
+    selectionForegroundColor: Color,
+    onFancyUnderline: ((underlineStyle: Int, x: Float, width: Float, color: Color) -> Unit)? = null,
+) {
+    val cells = line.cells
+    if (cells.isEmpty()) return
+
+    var runStartCol = -1
+    var runEndCol = -1
+    var runFirstText: String? = null
+    var runGroup = 0
+    var runFgArgb = 0
+    var runBold = false
+    var runItalic = false
+    var runSingleUnderline = false
+    var runStrike = false
+    var runHasFancyUnderline = false
+    var runBuilder: StringBuilder? = null
+    val advanceTolerance = maxOf(0.75f, charWidth * 0.04f)
+
+    fun applyPaintStyle(
+        fgArgb: Int,
+        bold: Boolean,
+        italic: Boolean,
+        singleUnderline: Boolean,
+        strike: Boolean,
+    ) {
+        textPaint.color = fgArgb
+        textPaint.isFakeBoldText = bold
+        textPaint.textSkewX = if (italic) -0.25f else 0f
+        textPaint.isUnderlineText = singleUnderline
+        textPaint.isStrikeThruText = strike
+    }
+
+    fun flushRun() {
+        if (runStartCol < 0) return
+        applyPaintStyle(runFgArgb, runBold, runItalic, runSingleUnderline, runStrike)
+        val runCols = runEndCol - runStartCol
+        if (runCols == 1) {
+            canvas.drawText(runFirstText!!, cellLeft[runStartCol], baselineY, textPaint)
+        } else {
+            val runText = runBuilder!!.toString()
+            val expectedWidth = cellLeft[runEndCol] - cellLeft[runStartCol]
+            val measuredWidth = textPaint.measureText(runText)
+            if (kotlin.math.abs(measuredWidth - expectedWidth) <= advanceTolerance) {
+                canvas.drawText(runText, cellLeft[runStartCol], baselineY, textPaint)
+            } else {
+                for (c in runStartCol until runEndCol) {
+                    cells[c].renderableText()?.let { cellText ->
+                        canvas.drawText(cellText, cellLeft[c], baselineY, textPaint)
+                    }
+                }
+            }
+        }
+        if (runHasFancyUnderline && onFancyUnderline != null) {
+            val fgColor = Color(runFgArgb)
+            for (c in runStartCol until runEndCol) {
+                val u = cells[c].underline
+                if (u == 2 || u == 3) {
+                    onFancyUnderline(u, cellLeft[c], charWidth * cells[c].width, fgColor)
+                }
+            }
+        }
+        runStartCol = -1
+        runFirstText = null
+        runHasFancyUnderline = false
+    }
+
+    for (col in cells.indices) {
+        val cell = cells[col]
+        val text = cell.renderableText()
+        if (text == null) {
+            flushRun()
+            continue
+        }
+
+        val isSelected = selectionManager?.isCellSelected(row, col, line) == true
         val isHyperlink = isRenderedHyperlinkCell(
             line = line,
             col = col,
             detectedUrlRow = detectedUrlRow,
             autoDetectUrls = autoDetectUrls,
         )
-
-        // Determine colors (handle reverse video and selection)
         val baseFgColor = if (cell.reverse) cell.bgColor else cell.fgColor
+        val fgColor = if (isSelected) selectionForegroundColor else baseFgColor
+        val fgArgb = fgColor.toArgb()
+        val singleUnderline = cell.underline == 1 || isHyperlink
+        val fancyUnderline = cell.underline == 2 || cell.underline == 3
+        val group = terminalShapingGroup(cell, text)
 
-        // Draw character
-        val text = cell.renderableText()
-        if (text != null) {
-            // Force high contrast for text on the selection background
-            val fgColor = if (isSelected) selectionForegroundColor else baseFgColor
-
-            // Configure text paint for this cell
-            textPaint.color = fgColor.toArgb()
-            textPaint.isFakeBoldText = cell.bold
-            textPaint.textSkewX = if (cell.italic) -0.25f else 0f
-            // Underline if cell has underline OR if it's a hyperlink
-            textPaint.isUnderlineText = cell.underline == 1 || isHyperlink
-            textPaint.isStrikeThruText = cell.strike
-
-            // Draw text
-            drawContext.canvas.nativeCanvas.drawText(
-                text,
-                cellLeft[col],
-                y + charBaseline,
-                textPaint,
-            )
-
-            // Draw double underline if needed
-            if (cell.underline == 2) {
-                drawDoubleUnderline(
-                    x = cellLeft[col],
-                    y = y + charBaseline,
-                    width = cellWidth,
-                    color = fgColor,
-                )
+        if (group == 0) {
+            flushRun()
+            applyPaintStyle(fgArgb, cell.bold, cell.italic, singleUnderline, cell.strike)
+            canvas.drawText(text, cellLeft[col], baselineY, textPaint)
+            if (fancyUnderline) {
+                onFancyUnderline?.invoke(cell.underline, cellLeft[col], charWidth * cell.width, fgColor)
             }
+            continue
+        }
 
-            // Draw curly underline if needed
-            if (cell.underline == 3) {
-                drawCurlyUnderline(
-                    x = cellLeft[col],
-                    y = y + charBaseline,
-                    width = cellWidth,
-                    charWidth = charWidth,
-                    color = fgColor,
-                )
+        val canExtendRun = runStartCol >= 0 &&
+            col == runEndCol &&
+            group == runGroup &&
+            fgArgb == runFgArgb &&
+            cell.bold == runBold &&
+            cell.italic == runItalic &&
+            singleUnderline == runSingleUnderline &&
+            cell.strike == runStrike
+
+        if (canExtendRun) {
+            val sb = runBuilder ?: StringBuilder(32).also { runBuilder = it }
+            if (runEndCol - runStartCol == 1) {
+                sb.setLength(0)
+                sb.append(runFirstText!!)
             }
+            sb.append(text)
+            runEndCol = col + 1
+            if (fancyUnderline) runHasFancyUnderline = true
+        } else {
+            flushRun()
+            runStartCol = col
+            runEndCol = col + 1
+            runFirstText = text
+            runGroup = group
+            runFgArgb = fgArgb
+            runBold = cell.bold
+            runItalic = cell.italic
+            runSingleUnderline = singleUnderline
+            runStrike = cell.strike
+            runHasFancyUnderline = fancyUnderline
         }
     }
-
-    // Inline images drawn above the text pass
-    line.images.filter { it.z >= 0 }.forEach { it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight) }
+    flushRun()
 }
 
 /**
@@ -4806,6 +4961,7 @@ private fun calculateDimensions(
     val textPaint = TextPaint().apply {
         this.typeface = typeface
         textSize = fontSize * density
+        configureTerminalTextPaint(this)
     }
 
     val charWidth = textPaint.measureText("M")
