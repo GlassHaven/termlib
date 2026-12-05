@@ -98,6 +98,12 @@ Terminal::Terminal(JNIEnv* env, jobject callbacks, int rows, int cols, bool enab
         env->ExceptionClear();
         mPushScrollbackRegionMethod = nullptr;
     }
+    mPushScrollbackPackedMethod = env->GetMethodID(callbacksClass, "pushScrollbackLinePacked",
+        "(I[C[B[I[I[IZI)I");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        mPushScrollbackPackedMethod = nullptr;
+    }
     mPopScrollbackMethod = env->GetMethodID(callbacksClass, "popScrollbackLine",
         "(I[Lorg/connectbot/terminal/ScreenCell;)I");
     if (!mPopScrollbackMethod) {
@@ -1244,20 +1250,12 @@ void Terminal::invokeBell() {
 }
 
 void Terminal::invokePushScrollbackLine(int cols, const VTermScreenCell* cells, bool softWrapped, int scrollEndRow) {
-    if (!mPushScrollbackMethod && !mPushScrollbackRegionMethod) {
+    if (!mPushScrollbackPackedMethod && !mPushScrollbackMethod && !mPushScrollbackRegionMethod) {
         return;
     }
 
     JNIEnv* env = mEnv;
     if (!env || env->ExceptionCheck()) return;
-
-    // Build a list to hold actual cells (excluding fullwidth placeholders)
-    std::vector<ScopedLocalRef<jobject>> screenCells;
-
-#define CELL_JNI_EXCEPTION_CONTINUE(env) \
-    do { if ((env)->ExceptionCheck()) { (env)->ExceptionDescribe(); (env)->ExceptionClear(); continue; } } while (0)
-#define CELL_JNI_EXCEPTION_BREAK(env) \
-    do { if ((env)->ExceptionCheck()) { (env)->ExceptionDescribe(); (env)->ExceptionClear(); break; } } while (0)
 
     // Unwritten cells at the right margin carry chars[0] == 0 (distinct from an
     // explicit 0x20 space), e.g. when a double-width glyph wraps early from
@@ -1270,6 +1268,101 @@ void Terminal::invokePushScrollbackLine(int cols, const VTermScreenCell* cells, 
             effectiveCols--;
         }
     }
+
+    if (mPushScrollbackPackedMethod) {
+        std::vector<jchar> packedChars;
+        packedChars.reserve(static_cast<size_t>(effectiveCols) + 8);
+        std::vector<jbyte> packedMeta;
+        packedMeta.reserve(static_cast<size_t>(effectiveCols));
+        std::vector<jint> packedFg;
+        packedFg.reserve(static_cast<size_t>(effectiveCols));
+        std::vector<jint> packedBg;
+        packedBg.reserve(static_cast<size_t>(effectiveCols));
+        std::vector<jint> packedStyle;
+        packedStyle.reserve(static_cast<size_t>(effectiveCols));
+
+        for (int i = 0; i < effectiveCols; i++) {
+            const VTermScreenCell& cell = cells[i];
+            const size_t startUtf16 = packedChars.size();
+            if (cell.chars[0] == 0) {
+                packedChars.push_back(' ');
+            } else {
+                for (int j = 0; j < VTERM_MAX_CHARS_PER_CELL && cell.chars[j] != 0; j++) {
+                    uint32_t cp = cell.chars[j];
+                    if (cp <= 0xFFFF) {
+                        packedChars.push_back(static_cast<jchar>(cp));
+                    } else {
+                        cp -= 0x10000;
+                        packedChars.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
+                        packedChars.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
+                    }
+                }
+            }
+            const int utf16Len = static_cast<int>(packedChars.size() - startUtf16);
+            const int width = cell.width < 1 ? 1 : (cell.width > 2 ? 2 : cell.width);
+            packedMeta.push_back(static_cast<jbyte>(((width & 0x3) << 6) | (utf16Len & 0x3F)));
+
+            uint8_t fgR, fgG, fgB;
+            uint8_t bgR, bgG, bgB;
+            resolveColor(cell.fg, fgR, fgG, fgB);
+            resolveColor(cell.bg, bgR, bgG, bgB);
+            packedFg.push_back(static_cast<jint>(0xFF000000u | (uint32_t(fgR) << 16) | (uint32_t(fgG) << 8) | uint32_t(fgB)));
+            packedBg.push_back(static_cast<jint>(0xFF000000u | (uint32_t(bgR) << 16) | (uint32_t(bgG) << 8) | uint32_t(bgB)));
+
+            int flags = 0;
+            if (cell.attrs.bold) flags |= 1;
+            if (cell.attrs.italic) flags |= 2;
+            if (cell.attrs.reverse) flags |= 4;
+            if (cell.attrs.strike) flags |= 8;
+            flags |= ((cell.attrs.underline & 0xFF) << 8);
+            packedStyle.push_back(flags);
+
+            if (cell.width == 2) {
+                i++;
+            }
+        }
+
+        const jsize cellCount = static_cast<jsize>(packedMeta.size());
+        const jsize charCount = static_cast<jsize>(packedChars.size());
+        ScopedLocalRef<jcharArray> jChars(env, env->NewCharArray(charCount));
+        ScopedLocalRef<jbyteArray> jMeta(env, env->NewByteArray(cellCount));
+        ScopedLocalRef<jintArray> jFg(env, env->NewIntArray(cellCount));
+        ScopedLocalRef<jintArray> jBg(env, env->NewIntArray(cellCount));
+        ScopedLocalRef<jintArray> jStyle(env, env->NewIntArray(cellCount));
+        if (jChars.get() && jMeta.get() && jFg.get() && jBg.get() && jStyle.get()) {
+            if (charCount > 0) env->SetCharArrayRegion(jChars.get(), 0, charCount, packedChars.data());
+            if (cellCount > 0) {
+                env->SetByteArrayRegion(jMeta.get(), 0, cellCount, packedMeta.data());
+                env->SetIntArrayRegion(jFg.get(), 0, cellCount, packedFg.data());
+                env->SetIntArrayRegion(jBg.get(), 0, cellCount, packedBg.data());
+                env->SetIntArrayRegion(jStyle.get(), 0, cellCount, packedStyle.data());
+            }
+            jint handled = env->CallIntMethod(
+                mCallbacks,
+                mPushScrollbackPackedMethod,
+                static_cast<jint>(cellCount),
+                jChars.get(),
+                jMeta.get(),
+                jFg.get(),
+                jBg.get(),
+                jStyle.get(),
+                static_cast<jboolean>(softWrapped),
+                static_cast<jint>(scrollEndRow)
+            );
+            JNI_CHECK_EXCEPTION(env);
+            if (handled >= 0) {
+                return;
+            }
+        }
+    }
+
+    // Build a list to hold actual cells (excluding fullwidth placeholders)
+    std::vector<ScopedLocalRef<jobject>> screenCells;
+
+#define CELL_JNI_EXCEPTION_CONTINUE(env) \
+    do { if ((env)->ExceptionCheck()) { (env)->ExceptionDescribe(); (env)->ExceptionClear(); continue; } } while (0)
+#define CELL_JNI_EXCEPTION_BREAK(env) \
+    do { if ((env)->ExceptionCheck()) { (env)->ExceptionDescribe(); (env)->ExceptionClear(); break; } } while (0)
 
     for (int i = 0; i < effectiveCols; i++) {
         const VTermScreenCell& cell = cells[i];

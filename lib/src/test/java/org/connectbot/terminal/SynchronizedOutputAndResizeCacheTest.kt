@@ -144,4 +144,85 @@ class SynchronizedOutputAndResizeCacheTest {
             emulator.close()
         }
     }
+
+    @Test
+    fun remoteTmuxScrollFloodWithoutLocalResizeCoalescesIntermediateFrames() {
+        val emulator = TerminalEmulatorFactory.create(initialRows = 8, initialCols = 40) as TerminalEmulatorImpl
+        try {
+            emulator.writeInput("\u001B[?1049h\u001B[HINITIAL_PANE_STATE".toByteArray())
+            shadowOf(Looper.getMainLooper()).idle()
+            emulator.processPendingUpdates()
+            assertTrue(emulator.snapshot.value.lines[0].text.startsWith("INITIAL_PANE_STATE"))
+
+            val seqBefore = emulator.snapshot.value.sequenceNumber
+            // Simulate tmux resizing a shared window (window-size latest) on tab focus WITHOUT
+            // a local resize() call, streaming 80 mini ?2026h..?2026l scroll chunks 5ms apart.
+            for (i in 1..80) {
+                val chunk = "\u001B[?2026h\u001B[1;7r\u001B[7S\u001B[1;1HSCROLL_STEP_$i\u001B[?2026l"
+                emulator.writeInput(chunk.toByteArray())
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(5))
+            }
+            emulator.writeInput(
+                "\u001B[?2026h\u001B[1;8r\u001B[2J\u001B[HSETTLED_BOTTOM_PROMPT\u001B[?2026l".toByteArray(),
+            )
+
+            val midEmissions = emulator.snapshot.value.sequenceNumber - seqBefore
+            assertTrue(
+                "Expected un-resized remote scroll flood to coalesce (< 4 snapshots across 80 sync scroll chunks), got $midEmissions",
+                midEmissions < 4,
+            )
+
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+            emulator.processPendingUpdates()
+            assertTrue(
+                "Expected settled bottom prompt after scroll flood, got '${emulator.snapshot.value.lines[0].text}'",
+                emulator.snapshot.value.lines[0].text.startsWith("SETTLED_BOTTOM_PROMPT"),
+            )
+        } finally {
+            emulator.close()
+        }
+    }
+
+    @Test
+    fun primaryScreenTranscriptFloodCoalescesAndPreservesScrollbackContent() {
+        val emulator = TerminalEmulatorFactory.create(
+            initialRows = 8,
+            initialCols = 40,
+            maxScrollbackLines = 500,
+        ) as TerminalEmulatorImpl
+        try {
+            emulator.writeInput("BEFORE_FLOOD\r\n".toByteArray())
+            shadowOf(Looper.getMainLooper()).idle()
+            emulator.processPendingUpdates()
+
+            val seqBefore = emulator.snapshot.value.sequenceNumber
+            // Stream 300 scrolled lines across 30 rapid chunks (4ms apart) with ANSI color + emoji/combining.
+            for (batch in 0 until 30) {
+                val sb = StringBuilder()
+                for (j in 0 until 10) {
+                    val lineNum = batch * 10 + j
+                    sb.append("\u001B[32mLine_%03d_e\u0301_\uD83D\uDE80\u001B[0m\r\n".format(lineNum))
+                }
+                emulator.writeInput(sb.toString().toByteArray())
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(4))
+            }
+
+            val midEmissions = emulator.snapshot.value.sequenceNumber - seqBefore
+            assertTrue(
+                "Expected primary-screen transcript flood to coalesce (< 4 snapshots across 30 chunks), got $midEmissions",
+                midEmissions < 4,
+            )
+
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+            emulator.processPendingUpdates()
+
+            val snap = emulator.snapshot.value
+            assertTrue("Expected scrollback >= 290 lines, got ${snap.scrollback.size}", snap.scrollback.size >= 290)
+            val joinedHistory = (snap.scrollback + snap.lines).joinToString("\n") { it.text }
+            assertTrue("Expected Line_000 in scrollback", joinedHistory.contains("Line_000_e\u0301_\uD83D\uDE80"))
+            assertTrue("Expected Line_299 on final screen", joinedHistory.contains("Line_299_e\u0301_\uD83D\uDE80"))
+        } finally {
+            emulator.close()
+        }
+    }
 }

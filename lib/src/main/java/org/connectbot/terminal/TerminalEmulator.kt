@@ -782,6 +782,32 @@ internal class TerminalEmulatorImpl(
         }
     }
 
+    // Automatic rapid scroll-flood coalescing: even when no local resize() fired
+    // (e.g. tmux window-size=latest resizing a shared window on tab focus, or a
+    // primary-screen CLI TUI reprinting thousands of lines), coalesce multi-screen
+    // scroll floods (>= 2 * rows within SCROLL_BURST_DETECTION_WINDOW_MS) into a
+    // quiet-window snapshot emission bounded by SCROLL_BURST_MAX_HOLD_MS.
+    private var scrollBurstWindowStartMs = 0L
+    private var scrollBurstWindowRows = 0
+    private var scrollBurstHoldStartMs = 0L
+    private var scrollBurstCoalescingActive = false
+    private val scrollBurstSettleRunnable = Runnable {
+        val shouldFlush = synchronized(damageLock) {
+            if (!scrollBurstCoalescingActive) {
+                false
+            } else {
+                scrollBurstCoalescingActive = false
+                scrollBurstHoldStartMs = 0L
+                scrollBurstWindowRows = 0
+                scrollBurstWindowStartMs = 0L
+                true
+            }
+        }
+        if (shouldFlush) {
+            processPendingUpdates()
+        }
+    }
+
     // Terminal properties
     private var terminalTitleText = ""
 
@@ -913,9 +939,12 @@ internal class TerminalEmulatorImpl(
     private fun noteAltResizeInputBurst() {
         var flushCapHit = false
         synchronized(damageLock) {
-            if (!altScreenActive) return
             val now = SystemClock.uptimeMillis()
-            if (!altResizeCoalescingActive && now > altResizeBurstListenUntilMs) return
+            if (extendScrollBurstHoldLocked(now)) {
+                flushCapHit = true
+            }
+            if (!altScreenActive) return@synchronized
+            if (!altResizeCoalescingActive && now > altResizeBurstListenUntilMs) return@synchronized
             if (!altResizeCoalescingActive) {
                 altResizeCoalescingActive = true
                 altResizeHoldStartMs = now
@@ -934,6 +963,43 @@ internal class TerminalEmulatorImpl(
         if (flushCapHit) {
             handler.post { processScheduledPendingUpdates() }
         }
+    }
+
+    private fun noteRapidScrollRowsLocked(scrolledRows: Int) {
+        if (scrolledRows <= 0) return
+        val now = SystemClock.uptimeMillis()
+        if (scrollBurstCoalescingActive) {
+            extendScrollBurstHoldLocked(now)
+            return
+        }
+        if (now - scrollBurstWindowStartMs > SCROLL_BURST_DETECTION_WINDOW_MS) {
+            scrollBurstWindowStartMs = now
+            scrollBurstWindowRows = scrolledRows
+        } else {
+            scrollBurstWindowRows += scrolledRows
+        }
+        val threshold = (rows * 2).coerceAtLeast(8)
+        if (scrollBurstWindowRows >= threshold) {
+            scrollBurstCoalescingActive = true
+            scrollBurstHoldStartMs = now
+            handler.removeCallbacks(scrollBurstSettleRunnable)
+            handler.postDelayed(scrollBurstSettleRunnable, SCROLL_BURST_QUIET_MS)
+        }
+    }
+
+    private fun extendScrollBurstHoldLocked(now: Long): Boolean {
+        if (!scrollBurstCoalescingActive) return false
+        if (now - scrollBurstHoldStartMs >= SCROLL_BURST_MAX_HOLD_MS) {
+            scrollBurstCoalescingActive = false
+            scrollBurstHoldStartMs = 0L
+            scrollBurstWindowRows = 0
+            scrollBurstWindowStartMs = 0L
+            handler.removeCallbacks(scrollBurstSettleRunnable)
+            return true
+        }
+        handler.removeCallbacks(scrollBurstSettleRunnable)
+        handler.postDelayed(scrollBurstSettleRunnable, SCROLL_BURST_QUIET_MS)
+        return false
     }
 
     /**
@@ -1178,6 +1244,12 @@ internal class TerminalEmulatorImpl(
 
     override fun damage(startRow: Int, endRow: Int, startCol: Int, endCol: Int): Int {
         synchronized(damageLock) {
+            if (altScreenActive &&
+                (endRow - startRow) >= (rows - 2).coerceAtLeast(2) &&
+                (endCol - startCol) >= (cols / 2).coerceAtLeast(1)
+            ) {
+                noteRapidScrollRowsLocked(endRow - startRow)
+            }
             addDamageRegion(startRow, endRow, startCol, endCol)
             requestProcessPendingUpdatesLocked()
         }
@@ -1188,6 +1260,11 @@ internal class TerminalEmulatorImpl(
         // Treat moverect as display damage on the destination. Semantic segments
         // are shifted alongside the moved text elsewhere, so preserve them here.
         synchronized(damageLock) {
+            if (src.startRow > dest.startRow &&
+                (dest.endCol - dest.startCol) >= (cols / 2).coerceAtLeast(1)
+            ) {
+                noteRapidScrollRowsLocked(src.startRow - dest.startRow)
+            }
             for (row in dest.startRow until dest.endRow) {
                 movedSegmentRows.add(row)
             }
@@ -1315,6 +1392,59 @@ internal class TerminalEmulatorImpl(
 
     override fun pushScrollbackLine(cols: Int, cells: Array<ScreenCell>, softWrapped: Boolean): Int = pushScrollbackLine(cols, cells, softWrapped, scrollEndRow = -1)
 
+    override fun pushScrollbackLinePacked(
+        cellCount: Int,
+        chars: CharArray,
+        cellMeta: ByteArray,
+        fgColors: IntArray,
+        bgColors: IntArray,
+        styleFlags: IntArray,
+        softWrapped: Boolean,
+        scrollEndRow: Int,
+    ): Int {
+        val cellList = if (maxScrollbackLines <= 0) {
+            emptyList()
+        } else {
+            val built = ArrayList<TerminalLine.Cell>(cellCount)
+            var charOffset = 0
+            for (idx in 0 until cellCount) {
+                val meta = cellMeta[idx].toInt() and 0xFF
+                val utf16Len = meta and 0x3F
+                val width = (meta ushr 6).coerceIn(1, 2)
+                if (utf16Len <= 0 || charOffset + utf16Len > chars.size) break
+                val ch = chars[charOffset]
+                val extra = if (utf16Len == 1) {
+                    TerminalLine.EMPTY_COMBINING_CHARS
+                } else {
+                    ArrayList<Char>(utf16Len - 1).apply {
+                        for (k in 1 until utf16Len) {
+                            add(chars[charOffset + k])
+                        }
+                    }
+                }
+                charOffset += utf16Len
+                val flags = styleFlags[idx]
+                built.add(
+                    TerminalLine.Cell(
+                        char = ch,
+                        combiningChars = extra,
+                        fgColor = Color(fgColors[idx]),
+                        bgColor = Color(bgColors[idx]),
+                        bold = (flags and 1) != 0,
+                        italic = (flags and 2) != 0,
+                        underline = (flags ushr 8) and 0xFF,
+                        reverse = (flags and 4) != 0,
+                        strike = (flags and 8) != 0,
+                        width = width,
+                    ),
+                )
+            }
+            built
+        }
+        appendScrollbackCells(cellList, softWrapped, scrollEndRow)
+        return 0
+    }
+
     override fun pushScrollbackLine(
         cols: Int,
         cells: Array<ScreenCell>,
@@ -1336,8 +1466,17 @@ internal class TerminalEmulatorImpl(
                 width = screenCell.width,
             )
         }
+        appendScrollbackCells(cellList, softWrapped, scrollEndRow)
+        return 0
+    }
 
+    private fun appendScrollbackCells(
+        cellList: List<TerminalLine.Cell>,
+        softWrapped: Boolean,
+        scrollEndRow: Int,
+    ) {
         synchronized(damageLock) {
+            noteRapidScrollRowsLocked(1)
             // Preserve semantic segments from line 0 (the line being scrolled out)
             // before shifting remaining segments within the scroll region.
             val line0Segments = if (currentLines.isNotEmpty()) {
@@ -1346,26 +1485,30 @@ internal class TerminalEmulatorImpl(
                 emptyList()
             }
 
-            val line = TerminalLine(row = -1, cells = cellList, softWrapped = softWrapped, semanticSegments = line0Segments)
-
-            scrollback.add(line)
-            scrollbackPushGeneration++
-            if (scrollback.size > maxScrollbackLines) {
-                scrollback.removeAt(0)
+            if (maxScrollbackLines > 0) {
+                val line = TerminalLine(row = -1, cells = cellList, softWrapped = softWrapped, semanticSegments = line0Segments)
+                scrollback.add(line)
+                scrollbackPushGeneration++
+                if (scrollback.size > maxScrollbackLines) {
+                    scrollback.removeAt(0)
+                    scrollbackEvictedCount++
+                    // The ring now holds exactly maxScrollbackLines history rows, so drop
+                    // any image placement that can no longer be reached by a history
+                    // line's snapshot query (row - size ≥ -maxScrollbackLines). #583
+                    imageStore.trimHistory(maxScrollbackLines)
+                }
+                scrollbackDirty = true
+            } else {
+                scrollbackPushGeneration++
                 scrollbackEvictedCount++
-                // The ring now holds exactly maxScrollbackLines history rows, so drop
-                // any image placement that can no longer be reached by a history
-                // line's snapshot query (row - size ≥ -maxScrollbackLines). #583
-                imageStore.trimHistory(maxScrollbackLines)
             }
-            scrollbackDirty = true
 
             // Under VTERM_DAMAGE_SCROLL, sb_pushline runs before moverect_user, so
             // use scrollEndRow passed directly from libvterm's moverect_internal /
             // resize_buffer. Only shift semanticSegments — never copy row+1's cells
             // onto row, which shifted undamaged lines below a DECSTBM region and
             // duplicated bottom cells before damage flushed.
-            if (currentLines.size > 1) {
+            if (currentLines.size > 1 && currentLines.any { it.semanticSegments.isNotEmpty() }) {
                 val shiftEnd = if (scrollEndRow > 0) {
                     scrollEndRow.coerceAtMost(currentLines.size)
                 } else {
@@ -1393,7 +1536,6 @@ internal class TerminalEmulatorImpl(
             propertyChanged = true
             requestProcessPendingUpdatesLocked()
         }
-        return 0
     }
 
     /**
@@ -1831,6 +1973,13 @@ internal class TerminalEmulatorImpl(
                 altResizeHoldStartMs = 0L
                 handler.removeCallbacks(altResizeSettleRunnable)
             }
+            if (scrollBurstCoalescingActive) {
+                scrollBurstCoalescingActive = false
+                scrollBurstHoldStartMs = 0L
+                scrollBurstWindowRows = 0
+                scrollBurstWindowStartMs = 0L
+                handler.removeCallbacks(scrollBurstSettleRunnable)
+            }
         }
         // A frame callback posted before close() still fires: Choreographer
         // callbacks are not in the Handler queue that close() drains, and no
@@ -1842,7 +1991,7 @@ internal class TerminalEmulatorImpl(
 
     private fun processScheduledPendingUpdates() {
         synchronized(damageLock) {
-            if (synchronizedUpdateActive || altResizeCoalescingActive) {
+            if (synchronizedUpdateActive || altResizeCoalescingActive || scrollBurstCoalescingActive) {
                 damagePosted = false
                 return
             }
@@ -2462,7 +2611,7 @@ internal class TerminalEmulatorImpl(
      * MUST be called with damageLock held.
      */
     private fun requestProcessPendingUpdatesLocked() {
-        if (synchronizedUpdateActive || altResizeCoalescingActive) return
+        if (synchronizedUpdateActive || altResizeCoalescingActive || scrollBurstCoalescingActive) return
         if (damagePosted) return
         damagePosted = true
         if (looper == Looper.getMainLooper()) {
@@ -2604,6 +2753,9 @@ internal class TerminalEmulatorImpl(
         private const val ALT_RESIZE_LISTEN_WINDOW_MS = 2_500L
         private const val ALT_RESIZE_QUIET_MS = 90L
         private const val ALT_RESIZE_MAX_HOLD_MS = 1_200L
+        private const val SCROLL_BURST_DETECTION_WINDOW_MS = 80L
+        private const val SCROLL_BURST_QUIET_MS = 90L
+        private const val SCROLL_BURST_MAX_HOLD_MS = 1_200L
         private val EMPTY_INT_ARRAY = IntArray(0)
     }
 }

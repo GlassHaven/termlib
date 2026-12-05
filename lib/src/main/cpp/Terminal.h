@@ -202,6 +202,7 @@ private:
     jmethodID mBellMethod;
     jmethodID mPushScrollbackMethod;
     jmethodID mPushScrollbackRegionMethod;
+    jmethodID mPushScrollbackPackedMethod{};
     jmethodID mPopScrollbackMethod;
     jmethodID mClearScrollbackMethod;
     jmethodID mKeyboardInputMethod;

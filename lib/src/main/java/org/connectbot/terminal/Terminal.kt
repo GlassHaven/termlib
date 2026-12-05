@@ -674,6 +674,12 @@ fun Terminal(
      * rendered canvas upward instead of sending SIGWINCH.
      */
     allowAltScreenKeyboardReflow: Boolean = true,
+    /**
+     * Optional host-measured keyboard-hidden container height (px) shared across
+     * tabs, so mounting a new tab while the soft keyboard is already open uses
+     * the exact hidden height instead of estimating from raw IME insets.
+     */
+    keyboardHiddenHeightPx: Int = 0,
 ) {
     if (LocalInspectionMode.current) {
         TerminalPreview(modifier, backgroundColor, foregroundColor)
@@ -734,6 +740,7 @@ fun Terminal(
         onGestureInjectorReady = onGestureInjectorReady,
         reflowOnKeyboard = reflowOnKeyboard,
         allowAltScreenKeyboardReflow = allowAltScreenKeyboardReflow,
+        keyboardHiddenHeightPx = keyboardHiddenHeightPx,
         mouseModeActive = mouseModeActive,
     )
 }
@@ -786,6 +793,7 @@ internal fun TerminalWithAccessibility(
     tapToPositionCursorOnPrompt: Boolean = false,
     reflowOnKeyboard: Boolean = false,
     allowAltScreenKeyboardReflow: Boolean = true,
+    keyboardHiddenHeightPx: Int = 0,
     mouseModeActive: Boolean = false,
 ) {
     if (terminalEmulator !is TerminalEmulatorImpl) {
@@ -1552,12 +1560,14 @@ internal fun TerminalWithAccessibility(
         // TUI (tmux/screen, or any app with mouse tracking active) that would
         // otherwise take the render-shift path and lose its TOP status row
         // (e.g. tmux's scroll/copy-mode indicator) off the top.
+        val effectiveMaxAvailableHeight =
+            if (keyboardHiddenHeightPx > 0) keyboardHiddenHeightPx else maxAvailableHeight
         val reflowToKeyboard = shouldReflowToKeyboard(
             altScreen = screenState.snapshot.altScreen,
             reflowOnKeyboard = reflowOnKeyboard,
             allowAltScreenReflow = allowAltScreenKeyboardReflow,
         )
-        val sizingHeight = if (reflowToKeyboard) availableHeight else maxAvailableHeight
+        val sizingHeight = if (reflowToKeyboard) availableHeight else effectiveMaxAvailableHeight
 
         // Resize terminal when the sizing dimensions change. On the primary
         // buffer a soft-keyboard toggle leaves the row count unchanged (#206);
@@ -1791,7 +1801,7 @@ internal fun TerminalWithAccessibility(
                 // and the top status row can't be pushed off the top.
                 0f
             } else {
-                val covered = (maxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
+                val covered = (effectiveMaxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
                 // Bottom-most non-blank row — what the user expects pinned above
                 // the keyboard. Scanned only when a shift might apply (keyboard
                 // up, primary buffer, at the live bottom); 0 otherwise so the

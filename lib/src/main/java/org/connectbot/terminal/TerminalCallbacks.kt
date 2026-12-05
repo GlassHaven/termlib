@@ -100,6 +100,22 @@ internal interface TerminalCallbacks {
     ): Int = pushScrollbackLine(cols, cells, softWrapped)
 
     /**
+     * Packed primitive-array scrollback push that avoids allocating [ScreenCell] and
+     * [ArrayList] JNI objects per cell during multi-thousand-line scroll bursts.
+     * Return `-1` to fall back to [pushScrollbackLine].
+     */
+    fun pushScrollbackLinePacked(
+        cellCount: Int,
+        chars: CharArray,
+        cellMeta: ByteArray,
+        fgColors: IntArray,
+        bgColors: IntArray,
+        styleFlags: IntArray,
+        softWrapped: Boolean,
+        scrollEndRow: Int,
+    ): Int = -1
+
+    /**
      * Called when a line should be popped from scrollback buffer.
      *
      * @param cols Number of columns expected
