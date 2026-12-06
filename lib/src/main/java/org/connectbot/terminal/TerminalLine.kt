@@ -160,6 +160,11 @@ internal data class TerminalLine(
         // and the placement id carried on the raw foreground colour. 0 for normal cells.
         val imageId: Long = 0L,
         val placementId: Long = 0L,
+        // Scrollback cells: true when native pushed this cell with libvterm's
+        // default foreground/background flag so backfill restores the flagged
+        // default rather than freezing the RGB in effect at push time.
+        val isDefaultFg: Boolean = false,
+        val isDefaultBg: Boolean = false,
     )
 
     companion object {
@@ -207,6 +212,8 @@ internal data class TerminalLine(
                     char = '\u0000',
                     fgColor = defaultFg,
                     bgColor = defaultBg,
+                    isDefaultFg = true,
+                    isDefaultBg = true,
                 )
             },
             softWrapped = false,
