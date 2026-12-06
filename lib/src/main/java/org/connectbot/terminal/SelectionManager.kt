@@ -145,6 +145,13 @@ interface SelectionController {
     fun getVisibleLineTexts(): List<String> = emptyList()
 
     /**
+     * True iff viewport [row] soft-wrapped onto `row + 1` (libvterm
+     * `continuation` flag), accounting for [scrollbackPosition]. Default false
+     * so existing test doubles compile.
+     */
+    fun isRowSoftWrapped(row: Int): Boolean = false
+
+    /**
      * Shift the selection's start anchor's row by [delta]. Used by the
      * Compose gesture handler during drag-extend with edge-zone
      * auto-scroll (see Terminal.kt GestureType.Selection): each scroll
@@ -510,10 +517,25 @@ internal class SelectionManager {
 
         when (mode) {
             SelectionMode.LINE -> {
-                selectionRange = range.copy(
-                    startCol = range.pane?.left ?: 0,
-                    endCol = range.pane?.right ?: (cols - 1),
-                )
+                val pane = range.pane
+                if (pane == null && snapshot != null) {
+                    val forward = range.startRow < range.endRow ||
+                        (range.startRow == range.endRow && range.startCol <= range.endCol)
+                    val minRow = minOf(range.startRow, range.endRow)
+                    val maxRow = maxOf(range.startRow, range.endRow)
+                    val logicalStart = logicalLineBounds(snapshot, minRow, scrollbackPosition).first
+                    val logicalEnd = logicalLineBounds(snapshot, maxRow, scrollbackPosition).second
+                    selectionRange = if (forward) {
+                        range.copy(startRow = logicalStart, startCol = 0, endRow = logicalEnd, endCol = cols - 1)
+                    } else {
+                        range.copy(startRow = logicalEnd, startCol = cols - 1, endRow = logicalStart, endCol = 0)
+                    }
+                } else {
+                    selectionRange = range.copy(
+                        startCol = pane?.left ?: 0,
+                        endCol = pane?.right ?: (cols - 1),
+                    )
+                }
             }
 
             SelectionMode.WORD -> {
@@ -529,13 +551,41 @@ internal class SelectionManager {
                             endCol = findWordBoundariesInPane(endLine, range.endCol, pane).second,
                         )
                     } else if (startLine != null && endLine != null) {
-                        val (newStartCol, _) = findWordBoundaries(startLine, range.startCol)
-                        val (_, newEndCol) = findWordBoundaries(endLine, range.endCol)
+                        val forward = range.startRow < range.endRow ||
+                            (range.startRow == range.endRow && range.startCol <= range.endCol)
+                        val firstAnchorRow = if (forward) range.startRow else range.endRow
+                        val firstAnchorCol = if (forward) range.startCol else range.endCol
+                        val secondAnchorRow = if (forward) range.endRow else range.startRow
+                        val secondAnchorCol = if (forward) range.endCol else range.startCol
 
-                        selectionRange = range.copy(
-                            startCol = newStartCol,
-                            endCol = newEndCol,
+                        val (snappedFirst, _) = findLogicalWordBoundaries(
+                            snapshot,
+                            firstAnchorRow,
+                            firstAnchorCol,
+                            scrollbackPosition,
                         )
+                        val (_, snappedSecond) = findLogicalWordBoundaries(
+                            snapshot,
+                            secondAnchorRow,
+                            secondAnchorCol,
+                            scrollbackPosition,
+                        )
+
+                        selectionRange = if (forward) {
+                            range.copy(
+                                startRow = snappedFirst.first,
+                                startCol = snappedFirst.second,
+                                endRow = snappedSecond.first,
+                                endCol = snappedSecond.second,
+                            )
+                        } else {
+                            range.copy(
+                                startRow = snappedSecond.first,
+                                startCol = snappedSecond.second,
+                                endRow = snappedFirst.first,
+                                endCol = snappedFirst.second,
+                            )
+                        }
                     }
                 }
             }
@@ -544,6 +594,66 @@ internal class SelectionManager {
                 // No adjustment needed
             }
         }
+    }
+
+    internal fun isRowSoftWrapped(snapshot: TerminalSnapshot, row: Int, scrollbackPosition: Int = 0): Boolean = getSnapshotLine(snapshot, row, scrollbackPosition)?.softWrapped == true
+
+    private fun logicalLineBounds(snapshot: TerminalSnapshot, row: Int, scrollbackPosition: Int): Pair<Int, Int> {
+        var first = row
+        while (getSnapshotLine(snapshot, first - 1, scrollbackPosition)?.softWrapped == true) {
+            first--
+        }
+        var last = row
+        while (getSnapshotLine(snapshot, last, scrollbackPosition)?.softWrapped == true &&
+            getSnapshotLine(snapshot, last + 1, scrollbackPosition) != null
+        ) {
+            last++
+        }
+        return first to last
+    }
+
+    private fun findLogicalWordBoundaries(
+        snapshot: TerminalSnapshot,
+        row: Int,
+        col: Int,
+        scrollbackPosition: Int,
+    ): Pair<Pair<Int, Int>, Pair<Int, Int>> {
+        val (chainStart, chainEnd) = logicalLineBounds(snapshot, row, scrollbackPosition)
+        if (chainStart == chainEnd) {
+            val line = getSnapshotLine(snapshot, row, scrollbackPosition) ?: return (row to col) to (row to col)
+            val (s, e) = findWordBoundaries(line, col)
+            return (row to s) to (row to e)
+        }
+        val flatRows = IntArray((chainEnd - chainStart + 1) * snapshot.cols.coerceAtLeast(1) + 16)
+        val flatCols = IntArray(flatRows.size)
+        val flatCells = ArrayList<TerminalLine.Cell>(flatRows.size)
+        var targetIdx = -1
+        for (r in chainStart..chainEnd) {
+            val line = getSnapshotLine(snapshot, r, scrollbackPosition) ?: continue
+            val limit = if (r < chainEnd) {
+                var lastNonNull = line.cells.lastIndex
+                while (lastNonNull > 0 && line.cells[lastNonNull].char == '\u0000') lastNonNull--
+                lastNonNull
+            } else {
+                line.cells.lastIndex
+            }
+            if (limit < 0) continue
+            val clampedTargetCol = if (r == row) col.coerceIn(0, limit) else -1
+            for (c in 0..limit) {
+                val idx = flatCells.size
+                if (idx >= flatRows.size) break
+                flatRows[idx] = r
+                flatCols[idx] = c
+                flatCells.add(line.cells[c])
+                if (r == row && c == clampedTargetCol) {
+                    targetIdx = idx
+                }
+            }
+        }
+        if (flatCells.isEmpty()) return (row to col) to (row to col)
+        val resolvedIdx = if (targetIdx >= 0) targetIdx else flatCells.lastIndex
+        val (startIdx, endIdx) = findWordBoundaries(flatCells, resolvedIdx)
+        return (flatRows[startIdx] to flatCols[startIdx]) to (flatRows[endIdx] to flatCols[endIdx])
     }
 
     /**

@@ -953,6 +953,80 @@ class SelectionManagerTest {
         )
     }
 
+    @Test
+    fun testWordModeSpansSoftWrappedLinesForwardAndBackward() {
+        val wrapped = TerminalSnapshot(
+            lines = listOf(
+                TerminalLine(row = 0, cells = "abcdefghij".map { cell(it) }, softWrapped = true),
+                TerminalLine(row = 1, cells = "klmnop    ".map { cell(it) }, softWrapped = false),
+            ),
+            scrollback = emptyList(),
+            cursorRow = 1,
+            cursorCol = 6,
+            cursorVisible = true,
+            cursorBlink = true,
+            cursorShape = CursorShape.BLOCK,
+            terminalTitle = "",
+            rows = 2,
+            cols = 10,
+            timestamp = System.currentTimeMillis(),
+            sequenceNumber = 1L,
+        )
+
+        // Start WORD selection on first physical row (col 7) -> expands onto continuation row 1 col 5.
+        selectionManager.startSelection(0, 7, cols = 10, mode = SelectionMode.WORD, snapshot = wrapped)
+        assertEquals(SelectionRange(0, 0, 1, 5), selectionManager.selectionRange)
+        assertEquals("abcdefghijklmnop", selectionManager.getSelectedText(wrapped))
+
+        // Start WORD selection on continuation row 1 (col 2) -> walks backward across row 0 soft wrap.
+        selectionManager.clearSelection()
+        selectionManager.startSelection(1, 2, cols = 10, mode = SelectionMode.WORD, snapshot = wrapped)
+        assertEquals(SelectionRange(0, 0, 1, 5), selectionManager.selectionRange)
+        assertEquals("abcdefghijklmnop", selectionManager.getSelectedText(wrapped))
+
+        // Hard-broken rows (softWrapped = false) stay within their own row.
+        val hardBroken = wrapped.copy(
+            lines = listOf(
+                TerminalLine(row = 0, cells = "abcdefghij".map { cell(it) }, softWrapped = false),
+                TerminalLine(row = 1, cells = "klmnop    ".map { cell(it) }, softWrapped = false),
+            ),
+        )
+        selectionManager.clearSelection()
+        selectionManager.startSelection(0, 7, cols = 10, mode = SelectionMode.WORD, snapshot = hardBroken)
+        assertEquals(SelectionRange(0, 0, 0, 9), selectionManager.selectionRange)
+        assertEquals("abcdefghij", selectionManager.getSelectedText(hardBroken))
+    }
+
+    @Test
+    fun testLineModeSpansEntireSoftWrappedLogicalLine() {
+        val wrapped = TerminalSnapshot(
+            lines = listOf(
+                TerminalLine(row = 0, cells = "first-part".map { cell(it) }, softWrapped = true),
+                TerminalLine(row = 1, cells = "-middle---".map { cell(it) }, softWrapped = true),
+                TerminalLine(row = 2, cells = "-tail     ".map { cell(it) }, softWrapped = false),
+                TerminalLine(row = 3, cells = "next-line ".map { cell(it) }, softWrapped = false),
+            ),
+            scrollback = emptyList(),
+            cursorRow = 3,
+            cursorCol = 0,
+            cursorVisible = true,
+            cursorBlink = true,
+            cursorShape = CursorShape.BLOCK,
+            terminalTitle = "",
+            rows = 4,
+            cols = 10,
+            timestamp = System.currentTimeMillis(),
+            sequenceNumber = 1L,
+        )
+
+        selectionManager.startSelection(1, 3, cols = 10, mode = SelectionMode.LINE, snapshot = wrapped)
+        assertEquals(SelectionRange(0, 0, 2, 9), selectionManager.selectionRange)
+        assertEquals("first-part-middle----tail", selectionManager.getSelectedText(wrapped))
+        assertTrue(selectionManager.isRowSoftWrapped(wrapped, 0))
+        assertTrue(selectionManager.isRowSoftWrapped(wrapped, 1))
+        assertFalse(selectionManager.isRowSoftWrapped(wrapped, 2))
+    }
+
     private fun makeTwoLineSnapshot(first: String, second: String): TerminalSnapshot {
         val cols = maxOf(first.length, second.length)
         val lines = listOf(first, second).mapIndexed { i, t ->

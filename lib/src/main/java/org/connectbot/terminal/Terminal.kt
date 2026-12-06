@@ -1251,6 +1251,8 @@ internal fun TerminalWithAccessibility(
                 screenState.getVisibleLine(row).text
             }
 
+            override fun isRowSoftWrapped(row: Int): Boolean = selectionManager.isRowSoftWrapped(screenState.snapshot, row, screenState.scrollbackPosition)
+
             override fun shiftSelectionStartByRows(delta: Int) {
                 selectionManager.shiftSelectionStartByRows(delta)
             }
