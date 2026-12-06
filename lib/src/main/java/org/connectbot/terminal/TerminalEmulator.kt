@@ -2514,7 +2514,24 @@ internal class TerminalEmulatorImpl(
         var row = anchorRow
         var startCol = anchorCol
 
-        while (row < lines.size && (row - anchorRow) < MAX_URL_SCAN_CONTINUATION_ROWS) {
+        val anchorCells = lines.getOrNull(anchorRow)?.cells?.size ?: 0
+        val anchorText = lines.getOrNull(anchorRow)?.columnText.orEmpty()
+        var anchorEndCol = anchorCol
+        while (anchorEndCol < anchorText.length && anchorText[anchorEndCol].isUrlSafe()) {
+            anchorEndCol++
+        }
+        val anchorTrimmedEnd = anchorText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
+        val anchorBoxWrapped = anchorCol in 0..4 &&
+            (anchorCells - anchorEndCol) in 0..4 &&
+            anchorEndCol == anchorTrimmedEnd &&
+            anchorEndCol - anchorCol >= (anchorCells - 8).coerceAtLeast(12)
+
+        while (row < lines.size &&
+            (
+                (row - anchorRow) < MAX_URL_SCAN_CONTINUATION_ROWS ||
+                    isLineSaturatedForUrlScan(lines[row - 1])
+                )
+        ) {
             val text = lines[row].columnText
             if (startCol !in text.indices || !text[startCol].isUrlSafe()) break
 
@@ -2523,7 +2540,15 @@ internal class TerminalEmulatorImpl(
                 endCol++
             }
 
-            val nextStart = continuationStart(lines, row, endCol)
+            val nextStart = continuationStart(
+                lines = lines,
+                previousRow = row,
+                previousStartCol = startCol,
+                previousEndCol = endCol,
+                anchorCol = anchorCol,
+                anchorEndCol = anchorEndCol,
+                anchorBoxWrapped = anchorBoxWrapped,
+            )
             if (nextStart != null) {
                 spans[row] = startCol until endCol
                 row++
@@ -2540,7 +2565,22 @@ internal class TerminalEmulatorImpl(
         return spans
     }
 
-    private fun continuationStart(lines: List<TerminalLine>, previousRow: Int, previousEndCol: Int): Int? {
+    private fun isLineSaturatedForUrlScan(line: TerminalLine): Boolean {
+        val cols = line.cells.size
+        val text = line.columnText
+        if (cols <= 0 || text.length < cols) return false
+        return isSaturatedUrlRow(cols) { text[it] } || isMarginSaturatedUrlRow(cols) { text[it] }
+    }
+
+    private fun continuationStart(
+        lines: List<TerminalLine>,
+        previousRow: Int,
+        previousStartCol: Int,
+        previousEndCol: Int,
+        anchorCol: Int,
+        anchorEndCol: Int,
+        anchorBoxWrapped: Boolean,
+    ): Int? {
         if (previousRow + 1 >= lines.size) return null
 
         val previousLine = lines[previousRow]
@@ -2548,7 +2588,6 @@ internal class TerminalEmulatorImpl(
         val previousTrimmedEnd = previousText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
         if (previousTrimmedEnd <= 0 || previousEndCol < previousTrimmedEnd) return null
 
-        val rowFilled = previousEndCol >= previousLine.cells.size || previousLine.softWrapped
         val nextText = lines[previousRow + 1].columnText
         val start = firstUrlSafeAfterPrefix(nextText) ?: return null
 
@@ -2558,6 +2597,17 @@ internal class TerminalEmulatorImpl(
         }
         val run = nextText.substring(start, end)
         if (run.trimDetectedUrl().isEmpty()) return null
+        if (run.contains("://")) return null
+
+        val nextTrimmedEnd = nextText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
+        val alignedBoxWrap = anchorBoxWrapped &&
+            previousStartCol == anchorCol &&
+            previousEndCol == anchorEndCol &&
+            start == anchorCol &&
+            end == nextTrimmedEnd &&
+            (end == anchorEndCol || run.any { !it.isLetter() })
+
+        val rowFilled = previousEndCol >= previousLine.cells.size || previousLine.softWrapped || alignedBoxWrap
 
         val prevEndsWithDelimiter = previousEndCol > 0 && previousText[previousEndCol - 1] in "/?&=#"
         val nextStartsWithQueryOrFragment = run.isNotEmpty() && run[0] in "?&#"

@@ -168,7 +168,7 @@ internal class TerminalScreenState(
         // "Follows it" means up to the next frame char: in a table row like
         // `| https://… | col3 |` the prose after the frame belongs to another
         // cell, and the URL still fills its own cell to the boundary.
-        val truncatable = cached == null || run {
+        val truncatable = cached == null || !cached.contains("://") || run {
             val trimmed = line.text.trimEnd()
             line.autoDetectedUrls.any { hit ->
                 col >= hit.first && col < hit.second &&
@@ -287,13 +287,22 @@ internal class TerminalScreenState(
         var row = anchorRow
         var startCol = anchorCol
 
+        val anchorText = getVisibleLine(anchorRow).columnText
+        var anchorEndCol = anchorCol
+        while (anchorEndCol < anchorText.length && anchorText[anchorEndCol].isUrlSafe()) {
+            anchorEndCol++
+        }
+        val anchorTrimmedEnd = anchorText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
+        val anchorBoxWrapped = anchorCol in 0..4 &&
+            (snapshot.cols - anchorEndCol) in 0..4 &&
+            anchorEndCol == anchorTrimmedEnd &&
+            anchorEndCol - anchorCol >= (snapshot.cols - 8).coerceAtLeast(12)
+
         // The row cap applies only to AMBIGUOUS continuations. A row that is
-        // URL-safe in every column was run straight through by the wrap and
-        // cannot be prose (a single space would disqualify it), so walking past
-        // it costs none of the safety the cap buys. Without this a URL wrapped
-        // over more rows than the cap — a 9-row OAuth URL in a 54-column tab —
-        // resolved to its first MAX_URL_CONTINUATION_ROWS rows and opened
-        // truncated.
+        // URL-safe in every column (or margin-to-margin inside a narrow TUI box)
+        // was run straight through by the wrap and cannot be prose (a single
+        // space would disqualify it), so walking past it costs none of the
+        // safety the cap buys.
         while (row < snapshot.rows &&
             ((row - anchorRow) < MAX_URL_CONTINUATION_ROWS || isSaturatedRow(row - 1))
         ) {
@@ -305,7 +314,14 @@ internal class TerminalScreenState(
                 endCol++
             }
 
-            val nextStart = continuationStart(row, endCol)
+            val nextStart = continuationStart(
+                previousRow = row,
+                previousStartCol = startCol,
+                previousEndCol = endCol,
+                anchorCol = anchorCol,
+                anchorEndCol = anchorEndCol,
+                anchorBoxWrapped = anchorBoxWrapped,
+            )
             if (nextStart != null) {
                 spans[row] = startCol until endCol
                 row++
@@ -323,15 +339,23 @@ internal class TerminalScreenState(
         return spans
     }
 
-    /** See [isSaturatedUrlRow] — a row the wrap filled edge to edge. */
+    /** See [isSaturatedUrlRow] / [isMarginSaturatedUrlRow] — a row the wrap filled edge to edge (or margin to margin). */
     private fun isSaturatedRow(row: Int): Boolean {
         if (row !in 0 until snapshot.rows) return false
         val text = getVisibleLine(row).columnText
         if (text.length < snapshot.cols) return false
-        return isSaturatedUrlRow(snapshot.cols) { text[it] }
+        return isSaturatedUrlRow(snapshot.cols) { text[it] } ||
+            isMarginSaturatedUrlRow(snapshot.cols) { text[it] }
     }
 
-    private fun continuationStart(previousRow: Int, previousEndCol: Int): Int? {
+    private fun continuationStart(
+        previousRow: Int,
+        previousStartCol: Int,
+        previousEndCol: Int,
+        anchorCol: Int,
+        anchorEndCol: Int,
+        anchorBoxWrapped: Boolean,
+    ): Int? {
         if (previousRow + 1 >= snapshot.rows) return null
 
         val previousLine = getVisibleLine(previousRow)
@@ -340,7 +364,6 @@ internal class TerminalScreenState(
         val previousTrimmedEnd = previousText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
         if (previousTrimmedEnd <= 0 || previousEndCol < previousTrimmedEnd) return null
 
-        val rowFilled = previousEndCol >= snapshot.cols || previousLine.softWrapped
         val nextRow = previousRow + 1
         val nextText = getVisibleLine(nextRow).columnText
         val start = firstUrlSafeAfterPrefix(nextText) ?: return null
@@ -357,6 +380,16 @@ internal class TerminalScreenState(
         // continuation — two independent URLs printed on adjacent rows must
         // not be joined even when the first row runs to the right margin.
         if (run.contains("://")) return null
+
+        val nextTrimmedEnd = nextText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
+        val alignedBoxWrap = anchorBoxWrapped &&
+            previousStartCol == anchorCol &&
+            previousEndCol == anchorEndCol &&
+            start == anchorCol &&
+            end == nextTrimmedEnd &&
+            (end == anchorEndCol || run.any { !it.isLetter() })
+
+        val rowFilled = previousEndCol >= snapshot.cols || previousLine.softWrapped || alignedBoxWrap
 
         val prevEndsWithDelimiter = previousEndCol > 0 &&
             previousText[previousEndCol - 1] in "/?&=#" &&

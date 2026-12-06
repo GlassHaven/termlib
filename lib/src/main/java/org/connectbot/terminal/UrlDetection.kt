@@ -38,6 +38,45 @@ internal inline fun isSaturatedUrlRow(cols: Int, charAt: (Int) -> Char): Boolean
 }
 
 /**
+ * True when a row's non-whitespace, non-decoration body is a single unbroken
+ * URL-safe run spanning the row within narrow TUI margins (0..4 cols on either
+ * side) — e.g. an OAuth URL rendered inside a 1-space-padded TUI box (`cols=49`,
+ * URL occupying `1..47`). Any internal space or trailing sentence punctuation
+ * disqualifies the row so prose never matches.
+ */
+internal inline fun isMarginSaturatedUrlRow(cols: Int, charAt: (Int) -> Char): Boolean {
+    if (cols < 12) return false
+    var first = 0
+    while (first < cols) {
+        val ch = charAt(first)
+        if (ch == '\u0000' || ch.isWhitespace() || ch.isUrlPrefixDecoration()) {
+            first++
+        } else {
+            break
+        }
+    }
+    var last = cols - 1
+    while (last >= first) {
+        val ch = charAt(last)
+        if (ch == '\u0000' || ch.isWhitespace() || ch.isUrlPrefixDecoration()) {
+            last--
+        } else {
+            break
+        }
+    }
+    if (first > last) return false
+    if (first > 4 || (cols - 1 - last) > 4) return false
+    if (last - first + 1 < (cols - 8).coerceAtLeast(12)) return false
+    if (charAt(last) in TRAILING_DETECTED_URL_PUNCTUATION) return false
+    for (c in first..last) {
+        if (!charAt(c).isUrlSafe()) return false
+    }
+    return true
+}
+
+internal fun Char.isAsciiHexDigit(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+
+/**
  * Regexes intentionally match URL-ish spans broadly; trim punctuation that is
  * usually prose around a URL rather than part of it.
  */

@@ -66,9 +66,11 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
 
     private val structural: Array<BooleanArray> by lazy { computeStructural() }
 
-    /** See [isSaturatedUrlRow] — a row the wrap filled edge to edge. */
-    private fun isSaturatedRow(r: Int): Boolean =
-        r in 0 until rows && isSaturatedUrlRow(cols) { cellChar[r][it] }
+    /** See [isSaturatedUrlRow] / [isMarginSaturatedUrlRow] — a row the wrap filled edge to edge (or margin to margin). */
+    private fun isSaturatedRow(r: Int): Boolean = r in 0 until rows && (
+        isSaturatedUrlRow(cols) { cellChar[r][it] } ||
+            isMarginSaturatedUrlRow(cols) { cellChar[r][it] }
+        )
 
     /** Entry point. Returns the full URL covering the tap, or null. */
     fun detect(tapRow: Int, tapCol: Int): String? {
@@ -313,11 +315,48 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
         var sawAlnum = false
         var runEnd = curStart
         while (runEnd < cols && cellChar[curRow][runEnd].isBlobUrlSafe()) {
-            if (cellChar[curRow][runEnd] in "/#?&=") sawStructural = true
-            if (cellChar[curRow][runEnd].isLetterOrDigit()) sawAlnum = true
+            val ch = cellChar[curRow][runEnd]
+            if (ch in "/#?&=" ||
+                (
+                    ch == '%' && (
+                        runEnd >= cols - 3 ||
+                            (
+                                runEnd + 2 < cols &&
+                                    cellChar[curRow][runEnd + 1].isAsciiHexDigit() &&
+                                    cellChar[curRow][runEnd + 2].isAsciiHexDigit()
+                                )
+                        )
+                    )
+            ) {
+                sawStructural = true
+            }
+            if (ch.isLetterOrDigit()) sawAlnum = true
             runEnd++
         }
         if (sawStructural && !sawAlnum) sawStructural = false
+
+        // Column-aligned TUI box wrap (e.g. a 15-row OAuth URL inside 1-space
+        // left/right padding on a 49-col screen): anchorRow filled from
+        // anchorStartCol..anchorEnd within narrow margins, prevRow filled the
+        // exact same columns, and curRow starts at anchorStartCol with nothing
+        // non-whitespace after its single URL-safe run.
+        val anchorEnd = findUrlSafeRunEnd(anchorRow, anchorStartCol)
+        val restBlank = (runEnd until rightFrame).all { cellChar[curRow][it].isWhitespace() }
+        if (anchorEnd != null &&
+            anchorStartCol in 0..4 &&
+            (cols - 1 - anchorEnd) in 0..4 &&
+            anchorEnd - anchorStartCol + 1 >= (cols - 8).coerceAtLeast(12) &&
+            (anchorEnd + 1 until cols).all { cellChar[anchorRow][it].isWhitespace() || structural[anchorRow][it] } &&
+            prevUrlStart == anchorStartCol &&
+            prevUrlEnd == anchorEnd &&
+            curStart == anchorStartCol &&
+            restBlank
+        ) {
+            val curEndCol = runEnd - 1
+            if (curEndCol == anchorEnd || (curStart until runEnd).any { !cellChar[curRow][it].isLetter() }) {
+                return curStart
+            }
+        }
 
         val runLen = runEnd - curStart
         val roomOnPrevRow = cols - (prevUrlEnd + 1)
@@ -349,8 +388,8 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
             // across lines, where the fragment carries no /#?&= of its own).
             // Indented prose is excluded — it carries more words, so the rest
             // of the line is not blank.
-            val restBlank = (runEnd until cols).all { cellChar[curRow][it].isWhitespace() }
-            val hangingIndentTail = curStart > 0 && restBlank && runLen in 1..(cols / 2)
+            val wholeRestBlank = (runEnd until cols).all { cellChar[curRow][it].isWhitespace() }
+            val hangingIndentTail = curStart > 0 && wholeRestBlank && runLen in 1..(cols / 2)
             // Second fallback, for a break inside a filename with prose
             // following it on the same row — the shape above requires the tail
             // to sit alone on its line, which a wrapped paragraph never does.

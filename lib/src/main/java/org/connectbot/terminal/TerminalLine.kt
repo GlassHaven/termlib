@@ -186,10 +186,12 @@ internal data class TerminalLine(
             // Scheme URLs: http(s)://... or ftp://...
             """(?:https?://|ftp://)[^\s<>"{}|\\^`\[\]]+""" +
                 // Bare domains with common TLDs, optional :port and /path.
+                // Negative lookbehind rejects matches starting mid-URL-token (e.g.
+                // `%2Fwww.googleapis.com` inside a wrapped percent-encoded query).
                 // `in`, `cc` and `app` are deliberately absent: as file extensions
                 // and package suffixes (`Makefile.in`, `main.cc`, `sh.haven.app`)
                 // they turn up in terminal output far more often than as domains. (#385)
-                """|(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+""" +
+                """|(?<![a-zA-Z0-9%@/_+=-])(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+""" +
                 """(?:com|org|net|edu|gov|io|dev|co|uk|de|fr|jp|ru|br|au|us|info|biz|me|tv)""" +
                 // The TLD has to end the token: no trailing letter/digit/hyphen (else
                 // `nginx.conf` matches `nginx.co`) and no further dotted segment (else
