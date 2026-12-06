@@ -315,6 +315,7 @@ internal class TerminalScreenState(
             }
 
             val nextStart = continuationStart(
+                anchorRow = anchorRow,
                 previousRow = row,
                 previousStartCol = startCol,
                 previousEndCol = endCol,
@@ -349,6 +350,7 @@ internal class TerminalScreenState(
     }
 
     private fun continuationStart(
+        anchorRow: Int,
         previousRow: Int,
         previousStartCol: Int,
         previousEndCol: Int,
@@ -384,10 +386,10 @@ internal class TerminalScreenState(
         val nextTrimmedEnd = nextText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
         val alignedBoxWrap = anchorBoxWrapped &&
             previousStartCol == anchorCol &&
-            previousEndCol == anchorEndCol &&
+            (snapshot.cols - previousEndCol) in 0..4 &&
             start == anchorCol &&
             end == nextTrimmedEnd &&
-            (end == anchorEndCol || run.any { !it.isLetter() })
+            ((snapshot.cols - end) in 0..4 || run.any { !it.isLetter() })
 
         val rowFilled = previousEndCol >= snapshot.cols || previousLine.softWrapped || alignedBoxWrap
 
@@ -397,8 +399,10 @@ internal class TerminalScreenState(
         val nextStartsWithQueryOrFragment = run.isNotEmpty() && run[0] in "?&#"
         val previousRun = previousText.substring(0, previousEndCol)
         val previousWouldTrim = previousRun.trimDetectedUrl().length < previousRun.length
+        val midBoxDotWrap = alignedBoxWrap &&
+            (anchorCol > 0 || anchorEndCol < snapshot.cols || previousRow > anchorRow)
         val rowFilledContinuation = rowFilled &&
-            (!previousWouldTrim || prevEndsWithDelimiter || nextStartsWithQueryOrFragment)
+            (!previousWouldTrim || midBoxDotWrap || prevEndsWithDelimiter || nextStartsWithQueryOrFragment)
         val continues = rowFilledContinuation || prevEndsWithDelimiter || nextStartsWithQueryOrFragment
 
         return if (continues) start else null
@@ -501,7 +505,9 @@ internal fun rememberTerminalScreenState(
     // state.snapshot still invalidate/recompose any composables that read it.
     LaunchedEffect(terminalEmulator) {
         terminalEmulator.snapshot.collect { newSnapshot ->
-            state.updateSnapshot(newSnapshot)
+            if (!terminalEmulator.urlProbeInFlight) {
+                state.updateSnapshot(newSnapshot)
+            }
         }
     }
 

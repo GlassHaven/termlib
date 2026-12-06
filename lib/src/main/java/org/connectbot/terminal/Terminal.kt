@@ -1634,6 +1634,9 @@ internal fun TerminalWithAccessibility(
             val newRows =
                 forcedSize?.first ?: charsPerDimension(sizingHeight, baseCharHeight)
 
+            while (terminalEmulator.urlProbeInFlight) {
+                delay(16L)
+            }
             val dimensions = terminalEmulator.dimensions
             if (newRows == dimensions.rows && newCols == dimensions.columns) {
                 initialResizeDone = true
@@ -3365,7 +3368,26 @@ internal fun TerminalWithAccessibility(
                                             )
 
                                             if (hyperlinkUrl != null) {
-                                                onHyperlinkClick(hyperlinkUrl)
+                                                val isOsc8 = screenState.getVisibleLine(tapRow)
+                                                    .getHyperlinkUrlAt(tapCol, autoDetectUrls = false) != null
+                                                val singleRowContainsFull = screenState.getVisibleLine(tapRow)
+                                                    .columnText.contains(hyperlinkUrl)
+                                                val shouldProbeUnwrap = !isOsc8 &&
+                                                    terminalEmulator.isAltScreenActive() &&
+                                                    screenState.scrollbackPosition == 0 &&
+                                                    terminalEmulator.dimensions.columns < TerminalEmulatorImpl.URL_PROBE_COLS &&
+                                                    (
+                                                        !singleRowContainsFull ||
+                                                            hyperlinkUrl.length >= (screenState.snapshot.cols - 8).coerceAtLeast(16)
+                                                        )
+                                                if (shouldProbeUnwrap) {
+                                                    scope.launch {
+                                                        val unwrapped = terminalEmulator.probeUnwrappedUrlViaTemporaryResize(hyperlinkUrl)
+                                                        currentOnHyperlinkClick(unwrapped)
+                                                    }
+                                                } else {
+                                                    currentOnHyperlinkClick(hyperlinkUrl)
+                                                }
                                             } else {
                                                 // Tap-to-position-cursor on an active prompt input
                                                 // line or REPL input box: synthesise arrow-key

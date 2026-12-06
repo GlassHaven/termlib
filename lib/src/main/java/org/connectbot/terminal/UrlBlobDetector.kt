@@ -348,12 +348,12 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
             anchorEnd - anchorStartCol + 1 >= (cols - 8).coerceAtLeast(12) &&
             (anchorEnd + 1 until cols).all { cellChar[anchorRow][it].isWhitespace() || structural[anchorRow][it] } &&
             prevUrlStart == anchorStartCol &&
-            prevUrlEnd == anchorEnd &&
+            (cols - 1 - prevUrlEnd) in 0..4 &&
             curStart == anchorStartCol &&
             restBlank
         ) {
             val curEndCol = runEnd - 1
-            if (curEndCol == anchorEnd || (curStart until runEnd).any { !cellChar[curRow][it].isLetter() }) {
+            if ((cols - 1 - curEndCol) in 0..4 || (curStart until runEnd).any { !cellChar[curRow][it].isLetter() }) {
                 return curStart
             }
         }

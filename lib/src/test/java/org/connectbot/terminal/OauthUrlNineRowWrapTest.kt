@@ -188,4 +188,87 @@ class OauthUrlNineRowWrapTest {
         assertEquals(null, screenState.getHyperlinkUrlAt(24, 10, autoDetectUrls = true))
         assertEquals(null, screenState.getHyperlinkUrlAt(26, 10, autoDetectUrls = true))
     }
+
+    @Test
+    fun `ceefax 54-col screen resolves and underlines past row ending in hostname dot`() {
+        val cols54 = 54
+        // Live 43x54 "ceefax" viewport captured on physical device (CPH2655):
+        // row 15 wraps right after the dot in `www.googleapis.` (`charAt(52) == '.'`),
+        // and rows 11, 17, 18, 19 start with bare-domain substrings.
+        val screen54 = listOf(
+            "                                                      ",
+            "     ▄▀▀▄                                             ",
+            "    ▀▀▀▀▀▀                                            ",
+            "   ▀▀▀▀▀▀▀▀                                           ",
+            "  ▄▀▀    ▀▀▄                                          ",
+            " ▄▀▀      ▀▀▄                                         ",
+            "                                                      ",
+            " Open the URL below in your browser:                  ",
+            " ──────────────────────────────────────────────────── ",
+            " https://accounts.google.com/o/oauth2/auth?access_typ ",
+            " e=offline&client_id=1071006060591-tmhssin2h21lcre235 ",
+            " vtolojh4g403ep.apps.googleusercontent.com&code_chall ",
+            " enge=HWzHe69nhm5Y6jykHKMAY4PBt4v7pqoXBazmIdEY8Dc&cod ",
+            " e_challenge_method=S256&prompt=consent&redirect_uri= ",
+            " https%3A%2F%2Fantigravity.google%2Foauth-callback&re ",
+            " sponse_type=code&scope=https%3A%2F%2Fwww.googleapis. ",
+            " com%2Fauth%2Fcloud-platform+https%3A%2F%2Fwww.google ",
+            " apis.com%2Fauth%2Fuserinfo.email+https%3A%2F%2Fwww.g ",
+            " oogleapis.com%2Fauth%2Fuserinfo.profile+https%3A%2F% ",
+            " 2Fwww.googleapis.com%2Fauth%2Fcclog+https%3A%2F%2Fww ",
+            " w.googleapis.com%2Fauth%2Fexperimentsandconfigs+http ",
+            " s%3A%2F%2Fwww.googleapis.com%2Fauth%2Faicode+openid& ",
+            " state=y4reLZmWzes34syIVr_kVA                         ",
+            " ──────────────────────────────────────────────────── ",
+            "                                                      ",
+            " After authenticating, copy the code displayed in the ",
+            " browser and paste it below:                          ",
+        )
+        val expectedUrl = screen54.subList(9, 23).joinToString("") { it.trim() }
+        val lines = screen54.mapIndexed { i, text ->
+            TerminalLine(
+                row = i,
+                cells = text.padEnd(cols54).map { ch ->
+                    TerminalLine.Cell(char = ch, fgColor = Color.White, bgColor = Color.Black)
+                },
+                softWrapped = false,
+            )
+        }
+        val screenState = TerminalScreenState(
+            TerminalSnapshot(
+                lines = lines,
+                scrollback = emptyList(),
+                cursorRow = 26,
+                cursorCol = 0,
+                cursorVisible = false,
+                cursorBlink = true,
+                cursorShape = CursorShape.BLOCK,
+                terminalTitle = "ian@msi-z790: ~",
+                rows = lines.size,
+                cols = cols54,
+                timestamp = 0L,
+                sequenceNumber = 1L,
+            ),
+        )
+
+        val tapFailures = mutableListOf<String>()
+        val underlineFailures = mutableListOf<String>()
+        for (r in 9..22) {
+            val lastUrlCol = screen54[r].indexOfLast { !it.isWhitespace() }
+            val detectedRow = screenState.getDetectedUrlRow(r, autoDetectUrls = true)
+            for (c in 1..lastUrlCol) {
+                val tapped = screenState.getHyperlinkUrlAt(r, c, autoDetectUrls = true)
+                if (tapped != expectedUrl) {
+                    tapFailures += "row=$r col=$c -> ${tapped ?: "null"}"
+                    break
+                }
+                if (detectedRow?.get(c) != expectedUrl) {
+                    underlineFailures += "row=$r col=$c -> ${detectedRow?.get(c) ?: "null"}"
+                    break
+                }
+            }
+        }
+        assertEquals("Tap failures: $tapFailures", emptyList<String>(), tapFailures)
+        assertEquals("Underline cache failures: $underlineFailures", emptyList<String>(), underlineFailures)
+    }
 }

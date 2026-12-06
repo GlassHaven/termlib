@@ -67,7 +67,11 @@ internal inline fun isMarginSaturatedUrlRow(cols: Int, charAt: (Int) -> Char): B
     if (first > last) return false
     if (first > 4 || (cols - 1 - last) > 4) return false
     if (last - first + 1 < (cols - 8).coerceAtLeast(12)) return false
-    if (charAt(last) in TRAILING_DETECTED_URL_PUNCTUATION) return false
+    if (charAt(last) in TRAILING_DETECTED_URL_PUNCTUATION &&
+        (first until last).all { charAt(it).isLetter() }
+    ) {
+        return false
+    }
     for (c in first..last) {
         if (!charAt(c).isUrlSafe()) return false
     }

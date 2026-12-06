@@ -25,11 +25,14 @@ import android.view.Choreographer
 import androidx.annotation.VisibleForTesting
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
@@ -111,6 +114,14 @@ sealed interface TerminalEmulator : AutoCloseable {
      * Resize the terminal.
      */
     fun resize(newRows: Int, newCols: Int)
+
+    /**
+     * Briefly widens an alternate-screen TUI/multiplexer session so a wrapped or
+     * viewport-clipped URL redraws on one line, extracts the full URL, and
+     * restores the original terminal dimensions. Returns [initialUrl] unchanged
+     * when not on the alternate screen or if no longer URL redraws in time.
+     */
+    suspend fun probeUnwrappedUrlViaTemporaryResize(initialUrl: String): String = initialUrl
 
     /**
      * Whether a rows-only grow backfills the top rows by popping scrollback
@@ -524,6 +535,18 @@ internal class TerminalEmulatorImpl(
     @JvmField
     @VisibleForTesting
     var onCellRunFetchedForTesting: (() -> Unit)? = null
+
+    /**
+     * True while [probeUnwrappedUrlViaTemporaryResize] is temporarily widening
+     * the alternate screen to read a full unwrapped URL before restoring the
+     * user's viewport dimensions. UI observers skip intermediate frames while
+     * set so the Canvas never flashes during the ~50-100ms probe.
+     */
+    @Volatile
+    internal var urlProbeInFlight: Boolean = false
+        private set
+
+    private val urlProbeBusy = AtomicBoolean(false)
 
     override fun setCellPixelSize(width: Int, height: Int): Unit = synchronized(damageLock) {
         require(width > 0 && height > 0)
@@ -1014,75 +1037,218 @@ internal class TerminalEmulatorImpl(
     /**
      * Resize the terminal.
      */
-    override fun resize(newRows: Int, newCols: Int): Unit = synchronized(configLock) {
-        if (closed) return
-        val pushGenBefore = synchronized(damageLock) {
-            if (newCols > 0 && newCols != cols && scrollback.isNotEmpty()) {
-                reflowScrollbackLocked(newCols)
-            }
-            scrollbackPushGeneration
-        }
-        whenOpen("resize") { terminalNative.resize(newRows, newCols) }
-        if (closed) return
+    override fun resize(newRows: Int, newCols: Int) {
+        resizeInternal(newRows, newCols, forUrlProbe = false)
+    }
 
+    private fun resizeInternal(
+        newRows: Int,
+        newCols: Int,
+        forUrlProbe: Boolean,
+    ) {
         val oldRows: Int
         val oldCols: Int
-        synchronized(damageLock) {
-            oldRows = rows
-            oldCols = cols
-            if (newCols > 0 && newCols != oldCols && scrollbackPushGeneration != pushGenBefore && scrollback.isNotEmpty()) {
-                reflowScrollbackLocked(newCols)
-            }
-            rows = newRows
-            cols = newCols
-            resizeGeneration++
-            if (altScreenActive && (newRows != oldRows || newCols != oldCols)) {
-                altResizeBurstListenUntilMs = SystemClock.uptimeMillis() + ALT_RESIZE_LISTEN_WINDOW_MS
-            }
-            val currentDefaultFg = currentDefaultForeground
-            val currentDefaultBg = currentDefaultBackground
-            imageStore.rows = newRows
-            imageStore.cols = newCols
-            val oldLines = currentLines
-            currentLines = List(newRows) { row ->
-                if (row < oldLines.size) {
-                    if (newCols == oldCols) {
-                        // Width unchanged (rows-only resize — height/keyboard/split changes):
-                        // the old cells are still valid for this width, so keep the REAL
-                        // content until invalidateDisplay()'s damage re-pull refreshes it.
-                        oldLines[row]
-                    } else {
-                        // Width changed (pinch-zoom / rotation): clip or pad the cached
-                        // cells to newCols so the screen retains its last visible content
-                        // instead of flashing blank while the reflowed redraw arrives.
-                        adaptCachedLineToCols(
-                            oldLine = oldLines[row],
-                            row = row,
-                            newCols = newCols,
-                            defaultFg = currentDefaultFg,
-                            defaultBg = currentDefaultBg,
-                        )
-                    }
-                } else {
-                    TerminalLine.empty(row, newCols, currentDefaultFg, currentDefaultBg)
+        synchronized(configLock) {
+            if (closed) return
+            val pushGenBefore = synchronized(damageLock) {
+                if (!forUrlProbe && newCols > 0 && newCols != cols && scrollback.isNotEmpty()) {
+                    reflowScrollbackLocked(newCols)
                 }
+                scrollbackPushGeneration
             }
-            if (newRows < oldLines.size) {
-                for (row in newRows until oldLines.size) {
-                    removeStoredSegmentTexts(row)
-                }
-            }
-            pendingDamageRegions.clear()
-            pendingDamageRegions.add(DamageRegion(0, newRows, 0, newCols, preserveSegments = true))
-            requestProcessPendingUpdatesLocked()
-        }
-        // #272 diagnostics: correlate intermittent blanks with resizes.
-        logger.debug("resize ${oldRows}x$oldCols -> ${newRows}x$newCols")
+            whenOpen("resize") { terminalNative.resize(newRows, newCols) }
+            if (closed) return
 
-        // Resize callback - post to handler to avoid blocking native thread
-        handler.post {
-            onResize?.invoke(TerminalDimensions(rows = newRows, columns = newCols))
+            synchronized(damageLock) {
+                oldRows = rows
+                oldCols = cols
+                if (!forUrlProbe && newCols > 0 && newCols != oldCols && scrollbackPushGeneration != pushGenBefore && scrollback.isNotEmpty()) {
+                    reflowScrollbackLocked(newCols)
+                }
+                rows = newRows
+                cols = newCols
+                resizeGeneration++
+                if (forUrlProbe) {
+                    altResizeCoalescingActive = false
+                    altResizeHoldStartMs = 0L
+                    altResizeBurstListenUntilMs = 0L
+                    handler.removeCallbacks(altResizeSettleRunnable)
+                } else if (altScreenActive && (newRows != oldRows || newCols != oldCols)) {
+                    altResizeBurstListenUntilMs = SystemClock.uptimeMillis() + ALT_RESIZE_LISTEN_WINDOW_MS
+                }
+                val currentDefaultFg = currentDefaultForeground
+                val currentDefaultBg = currentDefaultBackground
+                imageStore.rows = newRows
+                imageStore.cols = newCols
+                val oldLines = currentLines
+                currentLines = List(newRows) { row ->
+                    if (row < oldLines.size) {
+                        if (newCols == oldCols) {
+                            // Width unchanged (rows-only resize — height/keyboard/split changes):
+                            // the old cells are still valid for this width, so keep the REAL
+                            // content until invalidateDisplay()'s damage re-pull refreshes it.
+                            oldLines[row]
+                        } else {
+                            // Width changed (pinch-zoom / rotation): clip or pad the cached
+                            // cells to newCols so the screen retains its last visible content
+                            // instead of flashing blank while the reflowed redraw arrives.
+                            adaptCachedLineToCols(
+                                oldLine = oldLines[row],
+                                row = row,
+                                newCols = newCols,
+                                defaultFg = currentDefaultFg,
+                                defaultBg = currentDefaultBg,
+                            )
+                        }
+                    } else {
+                        TerminalLine.empty(row, newCols, currentDefaultFg, currentDefaultBg)
+                    }
+                }
+                if (newRows < oldLines.size) {
+                    for (row in newRows until oldLines.size) {
+                        removeStoredSegmentTexts(row)
+                    }
+                }
+                pendingDamageRegions.clear()
+                pendingDamageRegions.add(DamageRegion(0, newRows, 0, newCols, preserveSegments = true))
+                requestProcessPendingUpdatesLocked()
+            }
+            // #272 diagnostics: correlate intermittent blanks with resizes.
+            logger.debug("resize ${oldRows}x$oldCols -> ${newRows}x$newCols")
         }
+
+        if (forUrlProbe) {
+            processPendingUpdates()
+            onResize?.invoke(TerminalDimensions(rows = newRows, columns = newCols))
+        } else {
+            // Resize callback - post to handler to avoid blocking native thread
+            handler.post {
+                onResize?.invoke(TerminalDimensions(rows = newRows, columns = newCols))
+            }
+        }
+    }
+
+    /**
+     * Briefly widens an alternate-screen TUI/multiplexer session (`tmux`, `agy`,
+     * `claude`, `opencode`, etc.) to [URL_PROBE_COLS] x `max(origRows, URL_PROBE_MIN_ROWS)`
+     * so any wrapped or TUI-viewport-clipped URL (e.g. `(1-20 of 30 lines)` when
+     * the soft keyboard shrinks height) redraws intact on a single line, extracts
+     * the full URL, and immediately restores the original viewport dimensions.
+     */
+    override suspend fun probeUnwrappedUrlViaTemporaryResize(initialUrl: String): String {
+        if (!isAltScreenActive()) return initialUrl
+        val origDims = dimensions
+        val origRows = origDims.rows
+        val origCols = origDims.columns
+        val probeCols = URL_PROBE_COLS
+        val probeRows = maxOf(origRows, URL_PROBE_MIN_ROWS)
+        if (origCols >= probeCols || origRows <= 0 || origCols <= 0) return initialUrl
+        if (!urlProbeBusy.compareAndSet(false, true)) return initialUrl
+
+        val normalizedInitial = if (initialUrl.contains("://")) initialUrl else "https://$initialUrl"
+        val anchorPrefix = normalizedInitial.take(minOf(normalizedInitial.length, maxOf(20, origCols - 10)))
+        val rawFragment = initialUrl.removePrefix("https://").removePrefix("http://")
+        var resolvedUrl: String? = null
+
+        urlProbeInFlight = true
+        try {
+            resizeInternal(probeRows, probeCols, forUrlProbe = true)
+            val seqAfterWiden = _snapshot.value.sequenceNumber
+
+            withTimeoutOrNull(URL_PROBE_TIMEOUT_MS) {
+                while (true) {
+                    val syncActive = synchronized(damageLock) { synchronizedUpdateActive }
+                    if (!syncActive) {
+                        processPendingUpdates()
+                    }
+                    val snap = _snapshot.value
+                    if (snap.cols == probeCols && snap.sequenceNumber > seqAfterWiden) {
+                        val match = findMatchingUrlInSnapshot(snap, anchorPrefix, rawFragment)
+                        if (match != null) {
+                            resolvedUrl = match
+                            break
+                        }
+                    }
+                    delay(URL_PROBE_POLL_MS)
+                }
+                // Allow one brief beat in case a large TUI redraw arrived across two slices.
+                delay(URL_PROBE_SETTLE_MS)
+                val syncActive = synchronized(damageLock) { synchronizedUpdateActive }
+                if (!syncActive) {
+                    processPendingUpdates()
+                }
+                val latest = _snapshot.value
+                if (latest.cols == probeCols) {
+                    val match = findMatchingUrlInSnapshot(latest, anchorPrefix, rawFragment)
+                    if (match != null && match.length >= (resolvedUrl?.length ?: 0)) {
+                        resolvedUrl = match
+                    }
+                }
+            }
+        } finally {
+            try {
+                resizeInternal(origRows, origCols, forUrlProbe = true)
+                val seqAfterRestore = _snapshot.value.sequenceNumber
+                withTimeoutOrNull(URL_PROBE_RESTORE_TIMEOUT_MS) {
+                    while (true) {
+                        val syncActive = synchronized(damageLock) { synchronizedUpdateActive }
+                        if (!syncActive) {
+                            processPendingUpdates()
+                        }
+                        val snap = _snapshot.value
+                        if (snap.cols == origCols && snap.rows == origRows && snap.sequenceNumber > seqAfterRestore) {
+                            break
+                        }
+                        delay(URL_PROBE_POLL_MS)
+                    }
+                    delay(URL_PROBE_SETTLE_MS)
+                    val syncActive = synchronized(damageLock) { synchronizedUpdateActive }
+                    if (!syncActive) {
+                        processPendingUpdates()
+                    }
+                }
+            } finally {
+                urlProbeInFlight = false
+                synchronized(rebuildLock) {
+                    synchronized(configLock) {
+                        if (!closed && terminalNativeDelegate.isInitialized()) {
+                            synchronized(terminalNative) {
+                                _snapshot.value = buildSnapshot()
+                            }
+                        }
+                    }
+                }
+                urlProbeBusy.set(false)
+            }
+        }
+
+        val best = resolvedUrl
+        return if (best != null && best.length >= normalizedInitial.length) best else initialUrl
+    }
+
+    private fun findMatchingUrlInSnapshot(
+        snap: TerminalSnapshot,
+        anchorPrefix: String,
+        rawFragment: String,
+    ): String? {
+        var best: String? = null
+        for (line in snap.lines) {
+            val text = line.columnText
+            if (!text.contains("://") && !text.contains("www.", ignoreCase = true)) continue
+            for (match in TerminalLine.URL_REGEX.findAll(text)) {
+                val raw = match.value.trimDetectedUrl()
+                if (raw.isEmpty()) continue
+                val candidate = if (raw.contains("://")) raw else "https://$raw"
+                val matchesAnchor = candidate.startsWith(anchorPrefix)
+                val matchesFragment = rawFragment.length >= 12 && candidate.contains(rawFragment)
+                if (matchesAnchor || matchesFragment) {
+                    if (best == null || candidate.length > best.length) {
+                        best = candidate
+                    }
+                }
+            }
+        }
+        return best
     }
 
     /**
@@ -2820,6 +2986,12 @@ internal class TerminalEmulatorImpl(
         private const val SCROLL_BURST_DETECTION_WINDOW_MS = 80L
         private const val SCROLL_BURST_QUIET_MS = 90L
         private const val SCROLL_BURST_MAX_HOLD_MS = 1_200L
+        internal const val URL_PROBE_COLS = 1024
+        internal const val URL_PROBE_MIN_ROWS = 64
+        private const val URL_PROBE_POLL_MS = 15L
+        private const val URL_PROBE_SETTLE_MS = 25L
+        private const val URL_PROBE_TIMEOUT_MS = 450L
+        private const val URL_PROBE_RESTORE_TIMEOUT_MS = 200L
         private const val DEFAULT_COLOR = -1
         private val EMPTY_INT_ARRAY = IntArray(0)
     }
