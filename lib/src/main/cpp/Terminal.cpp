@@ -1314,6 +1314,8 @@ void Terminal::invokePushScrollbackLine(int cols, const VTermScreenCell* cells, 
             if (cell.attrs.italic) flags |= 2;
             if (cell.attrs.reverse) flags |= 4;
             if (cell.attrs.strike) flags |= 8;
+            if (VTERM_COLOR_IS_DEFAULT_FG(&cell.fg)) flags |= 16;
+            if (VTERM_COLOR_IS_DEFAULT_BG(&cell.bg)) flags |= 32;
             flags |= ((cell.attrs.underline & 0xFF) << 8);
             packedStyle.push_back(flags);
 
@@ -1430,10 +1432,10 @@ void Terminal::invokePushScrollbackLine(int cols, const VTermScreenCell* cells, 
         ScopedLocalRef<jobject> screenCell(env, env->NewObject(mScreenCellClass, mScreenCellConstructor,
             primaryChar,                    // char
             combiningList.get(),            // combiningChars: List<Char>
-            (jint)fgRed,                    // fgRed
+            (jint)(VTERM_COLOR_IS_DEFAULT_FG(&cell.fg) ? -1 : fgRed), // fgRed (-1 = default fg)
             (jint)fgGreen,                  // fgGreen
             (jint)fgBlue,                   // fgBlue
-            (jint)bgRed,                    // bgRed
+            (jint)(VTERM_COLOR_IS_DEFAULT_BG(&cell.bg) ? -1 : bgRed), // bgRed (-1 = default bg)
             (jint)bgGreen,                  // bgGreen
             (jint)bgBlue,                   // bgBlue
             (jboolean)cell.attrs.bold,      // bold (Z)
@@ -1527,6 +1529,9 @@ int Terminal::invokePopScrollbackLine(int cols, VTermScreenCell* cells) {
     ScopedLocalRef<jclass> charClass(env, env->FindClass("java/lang/Character"));
     jmethodID charValue = env->GetMethodID(charClass, "charValue", "()C");
 
+    VTermColor defaultFg, defaultBg;
+    vterm_state_get_default_colors(vterm_obtain_state(mVt), &defaultFg, &defaultBg);
+
     // Convert Java ScreenCell array to VTermScreenCell
     for (int i = 0; i < cols; i++) {
         ScopedLocalRef<jobject> screenCell(env, env->GetObjectArrayElement(cellArray, i));
@@ -1543,8 +1548,8 @@ int Terminal::invokePopScrollbackLine(int cols, VTermScreenCell* cells) {
             cell.attrs.underline = 0;
             cell.attrs.reverse = 0;
             cell.attrs.strike = 0;
-            vterm_color_rgb(&cell.fg, 192, 192, 192);
-            vterm_color_rgb(&cell.bg, 0, 0, 0);
+            cell.fg = defaultFg;
+            cell.bg = defaultBg;
             continue;
         }
 
@@ -1592,15 +1597,24 @@ int Terminal::invokePopScrollbackLine(int cols, VTermScreenCell* cells) {
             cell.chars[charIndex] = 0;
         }
 
-        // Get colors
-        uint8_t fgRed = env->GetIntField(screenCell, fgRedField);
-        uint8_t fgGreen = env->GetIntField(screenCell, fgGreenField);
-        uint8_t fgBlue = env->GetIntField(screenCell, fgBlueField);
-        uint8_t bgRed = env->GetIntField(screenCell, bgRedField);
-        uint8_t bgGreen = env->GetIntField(screenCell, bgGreenField);
-        uint8_t bgBlue = env->GetIntField(screenCell, bgBlueField);
-        vterm_color_rgb(&cell.fg, fgRed, fgGreen, fgBlue);
-        vterm_color_rgb(&cell.bg, bgRed, bgGreen, bgBlue);
+        // Get colors. A negative red channel marks the terminal's default
+        // colour: the cell was pushed with it, so it comes back as libvterm's
+        // flagged default and keeps following setDefaultColors instead of
+        // freezing the RGB it had at push time.
+        jint fgRed = env->GetIntField(screenCell, fgRedField);
+        jint fgGreen = env->GetIntField(screenCell, fgGreenField);
+        jint fgBlue = env->GetIntField(screenCell, fgBlueField);
+        jint bgRed = env->GetIntField(screenCell, bgRedField);
+        jint bgGreen = env->GetIntField(screenCell, bgGreenField);
+        jint bgBlue = env->GetIntField(screenCell, bgBlueField);
+        if (fgRed < 0)
+            cell.fg = defaultFg;
+        else
+            vterm_color_rgb(&cell.fg, fgRed, fgGreen, fgBlue);
+        if (bgRed < 0)
+            cell.bg = defaultBg;
+        else
+            vterm_color_rgb(&cell.bg, bgRed, bgGreen, bgBlue);
 
         // Get attributes
         cell.attrs.bold = env->GetBooleanField(screenCell, boldField);

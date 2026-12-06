@@ -24,6 +24,7 @@ import android.os.SystemClock
 import android.view.Choreographer
 import androidx.annotation.VisibleForTesting
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -856,6 +857,14 @@ internal class TerminalEmulatorImpl(
     private val terminalNativeDelegate = lazy {
         TerminalNative(this, enableAltScreen, xtversion = xtversion).apply {
             resize(initialRows, initialCols)
+            // Native starts on libvterm's stock colours; without this, output
+            // before the first setDefaultColors resolves "default" to them, and
+            // scrollback stores that RGB. Read currentDefault* so any theme
+            // applied before lazy native init takes effect immediately.
+            val (initFg, initBg) = synchronized(damageLock) {
+                currentDefaultForeground.toArgb() to currentDefaultBackground.toArgb()
+            }
+            setDefaultColors(initFg, initBg)
             if (setBoldHighbright(boldAsBright) != 0) {
                 logger.error("Failed to set boldAsBright=$boldAsBright")
             }
@@ -1436,6 +1445,8 @@ internal class TerminalEmulatorImpl(
                         reverse = (flags and 4) != 0,
                         strike = (flags and 8) != 0,
                         width = width,
+                        isDefaultFg = (flags and 16) != 0,
+                        isDefaultBg = (flags and 32) != 0,
                     ),
                 )
             }
@@ -1452,18 +1463,25 @@ internal class TerminalEmulatorImpl(
         scrollEndRow: Int,
     ): Int {
         // Convert ScreenCell array to TerminalLine
+        val (defFg, defBg) = synchronized(damageLock) {
+            currentDefaultForeground to currentDefaultBackground
+        }
         val cellList = cells.take(cols).map { screenCell ->
+            val defaultFg = screenCell.fgRed < 0
+            val defaultBg = screenCell.bgRed < 0
             TerminalLine.Cell(
                 char = screenCell.char,
                 combiningChars = screenCell.combiningChars.filter { it != '\u0000' },
-                fgColor = Color(screenCell.fgRed, screenCell.fgGreen, screenCell.fgBlue),
-                bgColor = Color(screenCell.bgRed, screenCell.bgGreen, screenCell.bgBlue),
+                fgColor = if (defaultFg) defFg else Color(screenCell.fgRed, screenCell.fgGreen, screenCell.fgBlue),
+                bgColor = if (defaultBg) defBg else Color(screenCell.bgRed, screenCell.bgGreen, screenCell.bgBlue),
                 bold = screenCell.bold,
                 italic = screenCell.italic,
                 underline = screenCell.underline,
                 reverse = screenCell.reverse,
                 strike = screenCell.strike,
                 width = screenCell.width,
+                isDefaultFg = defaultFg,
+                isDefaultBg = defaultBg,
             )
         }
         appendScrollbackCells(cellList, softWrapped, scrollEndRow)
@@ -1556,7 +1574,7 @@ internal class TerminalEmulatorImpl(
         fun TerminalLine.Cell.isTrailingBlank(): Boolean = char == ' ' &&
             combiningChars.isEmpty() &&
             !isImagePlaceholder &&
-            bgColor == defaultBg &&
+            (isDefaultBg || bgColor == defaultBg) &&
             !reverse &&
             !strike &&
             underline == 0
@@ -1750,24 +1768,20 @@ internal class TerminalEmulatorImpl(
             }
             poppedSoftWrapped = line.softWrapped
 
-            val defaultFgR = (currentDefaultForeground.red * 255).toInt()
-            val defaultFgG = (currentDefaultForeground.green * 255).toInt()
-            val defaultFgB = (currentDefaultForeground.blue * 255).toInt()
-            val defaultBgR = (currentDefaultBackground.red * 255).toInt()
-            val defaultBgG = (currentDefaultBackground.green * 255).toInt()
-            val defaultBgB = (currentDefaultBackground.blue * 255).toInt()
             fun blankScreenCell() = ScreenCell(
                 char = '\u0000',
-                fgRed = defaultFgR,
-                fgGreen = defaultFgG,
-                fgBlue = defaultFgB,
-                bgRed = defaultBgR,
-                bgGreen = defaultBgG,
-                bgBlue = defaultBgB,
+                fgRed = DEFAULT_COLOR,
+                fgGreen = 0,
+                fgBlue = 0,
+                bgRed = DEFAULT_COLOR,
+                bgGreen = 0,
+                bgBlue = 0,
             )
 
             // Place each cell at its display column so wide glyphs advance by 2 columns
             // instead of having the following character skipped by libvterm.
+            // A red channel of DEFAULT_COLOR hands native the terminal's default
+            // colour so cells pushed with the default follow the current theme.
             val limit = minOf(cols, cells.size)
             var displayCol = 0
             for (cell in line.cells) {
@@ -1776,10 +1790,10 @@ internal class TerminalEmulatorImpl(
                 cells[displayCol] = ScreenCell(
                     char = cell.char,
                     combiningChars = cell.combiningChars,
-                    fgRed = (cell.fgColor.red * 255).toInt(),
+                    fgRed = if (cell.isDefaultFg) DEFAULT_COLOR else (cell.fgColor.red * 255).toInt(),
                     fgGreen = (cell.fgColor.green * 255).toInt(),
                     fgBlue = (cell.fgColor.blue * 255).toInt(),
-                    bgRed = (cell.bgColor.red * 255).toInt(),
+                    bgRed = if (cell.isDefaultBg) DEFAULT_COLOR else (cell.bgColor.red * 255).toInt(),
                     bgGreen = (cell.bgColor.green * 255).toInt(),
                     bgBlue = (cell.bgColor.blue * 255).toInt(),
                     bold = cell.bold,
@@ -2756,6 +2770,7 @@ internal class TerminalEmulatorImpl(
         private const val SCROLL_BURST_DETECTION_WINDOW_MS = 80L
         private const val SCROLL_BURST_QUIET_MS = 90L
         private const val SCROLL_BURST_MAX_HOLD_MS = 1_200L
+        private const val DEFAULT_COLOR = -1
         private val EMPTY_INT_ARRAY = IntArray(0)
     }
 }
