@@ -2102,9 +2102,17 @@ static int on_resize(int rows, int cols, void *user)
     state->tabstops = newtabstops;
   }
 
+  int oldrows = state->rows;
+
   state->rows = rows;
   state->cols = cols;
 
+  // A region whose bottom sat on the old last row stays anchored to the last
+  // row. DECSTBM clamps "\e[1;9999r" (RouterOS) to the row count at the time,
+  // so without this a later grow leaves the bottom rows outside the region and
+  // linefeeds there stop scrolling.
+  if(state->scrollregion_bottom == oldrows)
+    state->scrollregion_bottom = state->scrollregion_top == 0 ? -1 : state->rows;
   if(state->scrollregion_bottom > -1)
     UBOUND(state->scrollregion_bottom, state->rows);
   if(state->scrollregion_right > -1)
@@ -2134,7 +2142,7 @@ static int on_resize(int rows, int cols, void *user)
     state->lineinfos[1] = fields.lineinfos[1];
   }
   else {
-    if(rows != state->rows) {
+    if(rows != oldrows) {
       for(int bufidx = BUFIDX_PRIMARY; bufidx <= BUFIDX_ALTSCREEN; bufidx++) {
         VTermLineInfo *oldlineinfo = state->lineinfos[bufidx];
         if(!oldlineinfo)
@@ -2143,13 +2151,14 @@ static int on_resize(int rows, int cols, void *user)
         VTermLineInfo *newlineinfo = vterm_allocator_malloc(state->vt, rows * sizeof(VTermLineInfo));
 
         int row;
-        for(row = 0; row < state->rows && row < rows; row++) {
+        for(row = 0; row < oldrows && row < rows; row++) {
           newlineinfo[row] = oldlineinfo[row];
         }
 
         for( ; row < rows; row++) {
           newlineinfo[row] = (VTermLineInfo){
             .doublewidth = 0,
+            .doubleheight = 0,
           };
         }
 

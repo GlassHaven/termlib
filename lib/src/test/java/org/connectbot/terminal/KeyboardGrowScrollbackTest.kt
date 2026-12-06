@@ -32,12 +32,11 @@ class KeyboardGrowScrollbackTest {
     /** DSR responses arrive here as if typed; native parse is synchronous. */
     private val keyboardOut = mutableListOf<ByteArray>()
 
-    private fun createEmulator(initialRows: Int, initialCols: Int): TerminalEmulatorImpl =
-        TerminalEmulatorFactory.create(
-            initialRows = initialRows,
-            initialCols = initialCols,
-            onKeyboardInput = { data -> synchronized(keyboardOut) { keyboardOut.add(data) } },
-        ) as TerminalEmulatorImpl
+    private fun createEmulator(initialRows: Int, initialCols: Int): TerminalEmulatorImpl = TerminalEmulatorFactory.create(
+        initialRows = initialRows,
+        initialCols = initialCols,
+        onKeyboardInput = { data -> synchronized(keyboardOut) { keyboardOut.add(data) } },
+    ) as TerminalEmulatorImpl
 
     private fun visibleText(e: TerminalEmulatorImpl): String {
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
@@ -62,8 +61,7 @@ class KeyboardGrowScrollbackTest {
         return (m.groupValues[1].toInt() - 1) to (m.groupValues[2].toInt() - 1)
     }
 
-    private fun String.escapeRepr() =
-        map { if (it.code < 32) "\\u%04x".format(it.code) else it }.joinToString("")
+    private fun String.escapeRepr() = map { if (it.code < 32) "\\u%04x".format(it.code) else it }.joinToString("")
 
     @Test
     fun `rows-only grow with scrollback keeps the cursor at its pre-grow cell`() = runBlocking {
@@ -254,5 +252,30 @@ class KeyboardGrowScrollbackTest {
         assertEquals("line-4", state.getVisibleLine(0).text.trimEnd())
         assertEquals("line-5", state.getVisibleLine(1).text.trimEnd())
         assertEquals("line-6", state.getVisibleLine(2).text.trimEnd())
+    }
+
+    @Test
+    fun `line editor redraw after grow lands on its own line`() = runBlocking {
+        val emulator = createEmulator(initialRows = 23, initialCols = 51)
+        for (i in 0..42) {
+            emulator.writeInput("L%02d".format(i).toByteArray())
+            if (i < 42) emulator.writeInput("\r\n".toByteArray())
+        }
+        delay(120)
+
+        emulator.resize(40, 51)
+        delay(120)
+
+        // RouterOS on SIGWINCH: redraw the prompt line in place, then the
+        // command runs and prints below it.
+        emulator.writeInput("\r> \u001b[Kcmd\r\nout1\r\nout2\r\n> ".toByteArray())
+        delay(120)
+
+        val lines = visibleText(emulator).lines()
+        assertEquals(
+            "history intact, prompt redrawn over L42, output below",
+            (6..41).map { "L%02d".format(it) } + listOf("> cmd", "out1", "out2", ">"),
+            lines,
+        )
     }
 }
