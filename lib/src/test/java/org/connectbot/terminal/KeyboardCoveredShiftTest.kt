@@ -293,4 +293,54 @@ class KeyboardCoveredShiftTest {
             0f,
         )
     }
+
+    @Test
+    fun panViewport_cursorAtTopInTmux_pansDownToRevealBottomStatusBarBeforeOverflowing() {
+        // Fresh tmux pane (#936 @AlphaDE): cursor at row 0 -> autoShiftPx = 0f,
+        // while 400px (20 rows + bottom status bar) sit covered behind the soft keyboard.
+        // Dragging finger UP (-250px) shifts the canvas UP to +250px with 0 overflow to tmux.
+        val step1 = panKeyboardCoveredViewport(
+            autoShiftPx = 0f,
+            manualPanDeltaPx = 0f,
+            maxCoveredPx = 400f,
+            dragDeltaY = -250f,
+        )
+        assertEquals(250f, step1.newManualPanDeltaPx, 0f)
+        assertEquals(0f, step1.leftoverDragDeltaY, 0f)
+
+        // Dragging finger UP another -250px clamps at maxCoveredPx (400px -> status bar visible)
+        // and passes the remaining -100px through to tmux / scrollback.
+        val step2 = panKeyboardCoveredViewport(
+            autoShiftPx = 0f,
+            manualPanDeltaPx = step1.newManualPanDeltaPx,
+            maxCoveredPx = 400f,
+            dragDeltaY = -250f,
+        )
+        assertEquals(400f, step2.newManualPanDeltaPx, 0f)
+        assertEquals(-100f, step2.leftoverDragDeltaY, 0f)
+    }
+
+    @Test
+    fun panViewport_cursorAtBottomInTmux_pansUpToRevealTopRowBeforeEnteringCopyMode() {
+        // Cursor at bottom of tmux -> autoShiftPx = 400f (top 20 rows shifted off-screen).
+        // Dragging finger DOWN (+300px) shifts canvas back down to 100px with 0 overflow.
+        val step1 = panKeyboardCoveredViewport(
+            autoShiftPx = 400f,
+            manualPanDeltaPx = 0f,
+            maxCoveredPx = 400f,
+            dragDeltaY = 300f,
+        )
+        assertEquals(-300f, step1.newManualPanDeltaPx, 0f)
+        assertEquals(0f, step1.leftoverDragDeltaY, 0f)
+
+        // Dragging finger DOWN another +220px reaches row 0 (shift 0px) and forwards +120px.
+        val step2 = panKeyboardCoveredViewport(
+            autoShiftPx = 400f,
+            manualPanDeltaPx = step1.newManualPanDeltaPx,
+            maxCoveredPx = 400f,
+            dragDeltaY = 220f,
+        )
+        assertEquals(-400f, step2.newManualPanDeltaPx, 0f)
+        assertEquals(120f, step2.leftoverDragDeltaY, 0f)
+    }
 }

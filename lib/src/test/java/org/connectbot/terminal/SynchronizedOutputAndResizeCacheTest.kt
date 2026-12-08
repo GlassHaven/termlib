@@ -225,4 +225,78 @@ class SynchronizedOutputAndResizeCacheTest {
             emulator.close()
         }
     }
+
+    @Test
+    fun altScreenResizeLatchesPreSigwinchSnapshotAcrossSshRttUntilRemoteRedrawSettles() {
+        val emulator = TerminalEmulatorFactory.create(initialRows = 8, initialCols = 40) as TerminalEmulatorImpl
+        try {
+            emulator.writeInput("\u001B[?1049h\u001B[1;1HTOP_BAR\u001B[8;1HSTATUS_ROW_8".toByteArray())
+            shadowOf(Looper.getMainLooper()).idle()
+            emulator.processPendingUpdates()
+
+            val seqBeforeResize = emulator.snapshot.value.sequenceNumber
+            assertEquals(8, emulator.snapshot.value.rows)
+            assertTrue(emulator.snapshot.value.lines[7].text.startsWith("STATUS_ROW_8"))
+
+            // Keyboard pops up -> height shrinks 8 -> 5 rows; remote SSH SIGWINCH takes 100ms RTT.
+            emulator.resize(5, 40)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+
+            // During the 100ms RTT (< 180ms latch), no intermediate cropped 5-row snapshot was emitted.
+            assertEquals(seqBeforeResize, emulator.snapshot.value.sequenceNumber)
+
+            // Remote TUI / tmux responds to SIGWINCH with the 5-row redraw.
+            emulator.writeInput("\u001B[2J\u001B[1;1HTOP_BAR_5\u001B[5;1HSTATUS_ROW_5".toByteArray())
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(110))
+
+            assertEquals(5, emulator.snapshot.value.rows)
+            assertTrue(emulator.snapshot.value.lines[0].text.startsWith("TOP_BAR_5"))
+            assertTrue(emulator.snapshot.value.lines[4].text.startsWith("STATUS_ROW_5"))
+            assertEquals(
+                "Expected single atomic post-SIGWINCH snapshot emission",
+                seqBeforeResize + 1,
+                emulator.snapshot.value.sequenceNumber,
+            )
+        } finally {
+            emulator.close()
+        }
+    }
+
+    @Test
+    fun sustainedHighVelocityAltScreenScrollDumpHoldsThrough120msFormattingPause() {
+        val emulator = TerminalEmulatorFactory.create(initialRows = 8, initialCols = 40) as TerminalEmulatorImpl
+        try {
+            emulator.writeInput("\u001B[?1049h\u001B[HBEFORE_DUMP".toByteArray())
+            shadowOf(Looper.getMainLooper()).idle()
+            emulator.processPendingUpdates()
+
+            val seqBefore = emulator.snapshot.value.sequenceNumber
+            // Stream 15 chunks x 7 scrolled rows (= 105 rows >= 6 * 8 high-velocity threshold).
+            for (i in 1..15) {
+                val chunk = "\u001B[1;7r\u001B[7S\u001B[1;1HMID_DUMP_CHUNK_$i"
+                emulator.writeInput(chunk.toByteArray())
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(10))
+            }
+            val seqBeforePause = emulator.snapshot.value.sequenceNumber
+            assertTrue("Expected at most 1 pre-threshold emission across 15 chunks, got ${seqBeforePause - seqBefore}", seqBeforePause - seqBefore <= 1)
+
+            // Simulate a 120ms markdown-rendering / SSH-window pause (> 90ms base quiet window,
+            // < 160ms high-velocity quiet window): must NOT flush MID_DUMP_CHUNK_15 during the pause.
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(120))
+            assertEquals(seqBeforePause, emulator.snapshot.value.sequenceNumber)
+            assertTrue(!emulator.snapshot.value.lines[0].text.startsWith("MID_DUMP_CHUNK_15"))
+
+            // Finish dump and let quiet window expire.
+            emulator.writeInput("\u001B[1;8r\u001B[2J\u001B[HFINAL_SETTLED_PANE".toByteArray())
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(180))
+
+            assertTrue(
+                "Expected settled pane text, got '${emulator.snapshot.value.lines[0].text}'",
+                emulator.snapshot.value.lines[0].text.startsWith("FINAL_SETTLED_PANE"),
+            )
+            assertEquals(seqBeforePause + 1, emulator.snapshot.value.sequenceNumber)
+        } finally {
+            emulator.close()
+        }
+    }
 }

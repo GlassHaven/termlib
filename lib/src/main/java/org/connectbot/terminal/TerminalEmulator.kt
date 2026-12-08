@@ -981,15 +981,18 @@ internal class TerminalEmulatorImpl(
                 altResizeCoalescingActive = true
                 altResizeHoldStartMs = now
             }
-            altResizeBurstListenUntilMs = now + ALT_RESIZE_QUIET_MS
-            if (now - altResizeHoldStartMs >= ALT_RESIZE_MAX_HOLD_MS) {
+            val highVelocity = scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)
+            val quietMs = if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_QUIET_MS else ALT_RESIZE_QUIET_MS
+            val maxHoldMs = if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_MAX_HOLD_MS else ALT_RESIZE_MAX_HOLD_MS
+            altResizeBurstListenUntilMs = now + quietMs
+            if (now - altResizeHoldStartMs >= maxHoldMs) {
                 altResizeCoalescingActive = false
                 altResizeHoldStartMs = now
                 handler.removeCallbacks(altResizeSettleRunnable)
                 flushCapHit = true
             } else {
                 handler.removeCallbacks(altResizeSettleRunnable)
-                handler.postDelayed(altResizeSettleRunnable, ALT_RESIZE_QUIET_MS)
+                handler.postDelayed(altResizeSettleRunnable, quietMs)
             }
         }
         if (flushCapHit) {
@@ -1001,6 +1004,7 @@ internal class TerminalEmulatorImpl(
         if (scrolledRows <= 0) return
         val now = SystemClock.uptimeMillis()
         if (scrollBurstCoalescingActive) {
+            scrollBurstWindowRows += scrolledRows
             extendScrollBurstHoldLocked(now)
             return
         }
@@ -1014,14 +1018,22 @@ internal class TerminalEmulatorImpl(
         if (scrollBurstWindowRows >= threshold) {
             scrollBurstCoalescingActive = true
             scrollBurstHoldStartMs = now
+            val quietMs = if (scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)) {
+                SCROLL_BURST_HIGH_VELOCITY_QUIET_MS
+            } else {
+                SCROLL_BURST_QUIET_MS
+            }
             handler.removeCallbacks(scrollBurstSettleRunnable)
-            handler.postDelayed(scrollBurstSettleRunnable, SCROLL_BURST_QUIET_MS)
+            handler.postDelayed(scrollBurstSettleRunnable, quietMs)
         }
     }
 
     private fun extendScrollBurstHoldLocked(now: Long): Boolean {
         if (!scrollBurstCoalescingActive) return false
-        if (now - scrollBurstHoldStartMs >= SCROLL_BURST_MAX_HOLD_MS) {
+        val highVelocity = scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)
+        val maxHoldMs = if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_MAX_HOLD_MS else SCROLL_BURST_MAX_HOLD_MS
+        val quietMs = if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_QUIET_MS else SCROLL_BURST_QUIET_MS
+        if (now - scrollBurstHoldStartMs >= maxHoldMs) {
             scrollBurstCoalescingActive = false
             scrollBurstHoldStartMs = 0L
             scrollBurstWindowRows = 0
@@ -1030,7 +1042,7 @@ internal class TerminalEmulatorImpl(
             return true
         }
         handler.removeCallbacks(scrollBurstSettleRunnable)
-        handler.postDelayed(scrollBurstSettleRunnable, SCROLL_BURST_QUIET_MS)
+        handler.postDelayed(scrollBurstSettleRunnable, quietMs)
         return false
     }
 
@@ -1074,7 +1086,15 @@ internal class TerminalEmulatorImpl(
                     altResizeBurstListenUntilMs = 0L
                     handler.removeCallbacks(altResizeSettleRunnable)
                 } else if (altScreenActive && (newRows != oldRows || newCols != oldCols)) {
-                    altResizeBurstListenUntilMs = SystemClock.uptimeMillis() + ALT_RESIZE_LISTEN_WINDOW_MS
+                    val now = SystemClock.uptimeMillis()
+                    altResizeBurstListenUntilMs = now + ALT_RESIZE_LISTEN_WINDOW_MS
+                    // Latch the pre-SIGWINCH snapshot across the initial SSH RTT gap so
+                    // Compose does not paint an intermediate locally-cropped frame before
+                    // the remote TUI / tmux SIGWINCH redraw arrives (#936).
+                    altResizeCoalescingActive = true
+                    altResizeHoldStartMs = now
+                    handler.removeCallbacks(altResizeSettleRunnable)
+                    handler.postDelayed(altResizeSettleRunnable, ALT_RESIZE_INITIAL_LATCH_MS)
                 }
                 val currentDefaultFg = currentDefaultForeground
                 val currentDefaultBg = currentDefaultBackground
@@ -2981,11 +3001,14 @@ internal class TerminalEmulatorImpl(
         private const val MAX_URL_SCAN_CONTINUATION_ROWS = 6
         private const val SYNC_UPDATE_TIMEOUT_MS = 250L
         private const val ALT_RESIZE_LISTEN_WINDOW_MS = 2_500L
+        private const val ALT_RESIZE_INITIAL_LATCH_MS = 180L
         private const val ALT_RESIZE_QUIET_MS = 90L
         private const val ALT_RESIZE_MAX_HOLD_MS = 1_200L
         private const val SCROLL_BURST_DETECTION_WINDOW_MS = 80L
         private const val SCROLL_BURST_QUIET_MS = 90L
         private const val SCROLL_BURST_MAX_HOLD_MS = 1_200L
+        private const val SCROLL_BURST_HIGH_VELOCITY_QUIET_MS = 160L
+        private const val SCROLL_BURST_HIGH_VELOCITY_MAX_HOLD_MS = 2_400L
         internal const val URL_PROBE_COLS = 1024
         internal const val URL_PROBE_MIN_ROWS = 64
         private const val URL_PROBE_POLL_MS = 15L

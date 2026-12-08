@@ -1121,9 +1121,11 @@ internal fun TerminalWithAccessibility(
         screenState.snapshot.scrollback.size * baseCharHeight
     }
     // Extra vertical pan distance while the soft keyboard covers the bottom of
-    // the un-reflowed grid (#911): lets swipes pan through the keyboard-shifted
-    // top rows even when scrollback is empty or already at the oldest line.
+    // the un-reflowed grid (#911, #936): lets swipes pan bidirectionally across
+    // the full `[0, rawKeyboardCoveredPx]` window before forwarding overflow
+    // travel to scrollback or remote mouse/arrow scroll.
     var keyboardShiftMaxPx by remember(terminalEmulator) { mutableFloatStateOf(0f) }
+    var manualKeyboardPanDeltaPx by remember(terminalEmulator) { mutableFloatStateOf(0f) }
     val maxScroll = remember(scrollbackMaxPx, keyboardShiftMaxPx) {
         scrollbackMaxPx + keyboardShiftMaxPx
     }
@@ -1835,6 +1837,12 @@ internal fun TerminalWithAccessibility(
         // scrolled off the top. The render translate uses this and touch
         // hit-testing adds it back; 0 when the keyboard is hidden.
         // rememberUpdatedState so the gesture lambda reads the live value.
+        val rawKeyboardCoveredPx =
+            if (reflowToKeyboard) {
+                0f
+            } else {
+                (effectiveMaxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
+            }
         val baseKeyboardShiftPx =
             if (reflowToKeyboard) {
                 // PTY reflowed to the keyboard-shrunk height (resize), so the
@@ -1842,7 +1850,7 @@ internal fun TerminalWithAccessibility(
                 // and the top status row can't be pushed off the top.
                 0f
             } else {
-                val covered = (effectiveMaxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
+                val covered = rawKeyboardCoveredPx
                 // Bottom-most non-blank row — what the user expects pinned above
                 // the keyboard. Scanned only when a shift might apply (keyboard
                 // up, primary buffer, at the live bottom); 0 otherwise so the
@@ -1869,52 +1877,78 @@ internal fun TerminalWithAccessibility(
                     allowAltScreenShift = allowAltShift,
                 )
             }
+        LaunchedEffect(
+            rawKeyboardCoveredPx <= 0f,
+            screenState.snapshot.cursorRow,
+            screenState.snapshot.cursorCol,
+        ) {
+            if (manualKeyboardPanDeltaPx != 0f) {
+                manualKeyboardPanDeltaPx = 0f
+            }
+        }
         SideEffect {
             if (keyboardShiftMaxPx != baseKeyboardShiftPx) {
                 keyboardShiftMaxPx = baseKeyboardShiftPx
             }
         }
+        val autoKeyboardShiftPx = effectiveKeyboardCoveredShiftPx(
+            baseShiftPx = baseKeyboardShiftPx,
+            scrollOffsetPx = scrollOffset.value,
+            scrollbackMaxPx = scrollbackMaxPx,
+        )
+        val currentRawKeyboardCoveredPx by rememberUpdatedState(rawKeyboardCoveredPx)
+        val currentAutoKeyboardShiftPx by rememberUpdatedState(autoKeyboardShiftPx)
         val keyboardCoveredPx by rememberUpdatedState(
-            effectiveKeyboardCoveredShiftPx(
-                baseShiftPx = baseKeyboardShiftPx,
-                scrollOffsetPx = scrollOffset.value,
-                scrollbackMaxPx = scrollbackMaxPx,
-            ),
+            if (rawKeyboardCoveredPx <= 0f) {
+                0f
+            } else {
+                (autoKeyboardShiftPx + manualKeyboardPanDeltaPx).coerceIn(0f, rawKeyboardCoveredPx)
+            },
         )
 
         val handleClassifiedTwoFingerSwipe: (Float, Float, Float) -> Unit = { deltaY, x, y ->
             if (deltaY == 0f) {
                 indirectSwipeAccumY[0] = 0f
-            } else if (gestureCallback != null) {
-                // Match the ordinary touch-drag path: turn physical travel into
-                // terminal wheel steps for tmux/vim/etc.
-                indirectSwipeAccumY[0] += deltaY
-                while (kotlin.math.abs(indirectSwipeAccumY[0]) >= scrollThreshold) {
-                    val scrollUp = indirectSwipeAccumY[0] > 0
-                    indirectSwipeAccumY[0] +=
-                        if (scrollUp) -scrollThreshold else scrollThreshold
-                    val col = (x / currentCharWidth.value).toInt()
-                        .coerceIn(0, screenState.snapshot.cols - 1)
-                    val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
-                        .coerceIn(0, screenState.snapshot.rows - 1)
-                    val consumed = gestureCallback.onScroll(col, row, scrollUp)
-                    if (!consumed) {
-                        screenState.scrollBy(if (scrollUp) 1 else -1)
-                        coroutineScope.launch {
-                            scrollOffset.snapTo(
-                                screenState.scrollbackPosition * currentCharHeight.value,
-                            )
+            } else {
+                val panStep = panKeyboardCoveredViewport(
+                    autoShiftPx = currentAutoKeyboardShiftPx,
+                    manualPanDeltaPx = manualKeyboardPanDeltaPx,
+                    maxCoveredPx = currentRawKeyboardCoveredPx,
+                    dragDeltaY = deltaY,
+                )
+                manualKeyboardPanDeltaPx = panStep.newManualPanDeltaPx
+                val remainingDeltaY = panStep.leftoverDragDeltaY
+                if (remainingDeltaY != 0f && gestureCallback != null) {
+                    // Match the ordinary touch-drag path: turn physical travel into
+                    // terminal wheel steps for tmux/vim/etc.
+                    indirectSwipeAccumY[0] += remainingDeltaY
+                    while (kotlin.math.abs(indirectSwipeAccumY[0]) >= scrollThreshold) {
+                        val scrollUp = indirectSwipeAccumY[0] > 0
+                        indirectSwipeAccumY[0] +=
+                            if (scrollUp) -scrollThreshold else scrollThreshold
+                        val col = (x / currentCharWidth.value).toInt()
+                            .coerceIn(0, screenState.snapshot.cols - 1)
+                        val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
+                            .coerceIn(0, screenState.snapshot.rows - 1)
+                        val consumed = gestureCallback.onScroll(col, row, scrollUp)
+                        if (!consumed) {
+                            screenState.scrollBy(if (scrollUp) 1 else -1)
+                            coroutineScope.launch {
+                                scrollOffset.snapTo(
+                                    screenState.scrollbackPosition * currentCharHeight.value,
+                                )
+                            }
                         }
                     }
+                } else if (remainingDeltaY != 0f) {
+                    // Local terminal scrollback remains pixel-smooth, exactly like
+                    // a direct touch drag.
+                    val newOffset =
+                        (scrollOffset.value + remainingDeltaY).coerceIn(0f, currentMaxScroll.value)
+                    coroutineScope.launch { scrollOffset.snapTo(newOffset) }
+                    val lines = (newOffset / currentCharHeight.value).toInt()
+                    screenState.scrollBy(lines - screenState.scrollbackPosition)
                 }
-            } else {
-                // Local terminal scrollback remains pixel-smooth, exactly like
-                // a direct touch drag.
-                val newOffset =
-                    (scrollOffset.value + deltaY).coerceIn(0f, currentMaxScroll.value)
-                coroutineScope.launch { scrollOffset.snapTo(newOffset) }
-                val lines = (newOffset / currentCharHeight.value).toInt()
-                screenState.scrollBy(lines - screenState.scrollbackPosition)
             }
         }
 
@@ -3046,11 +3080,19 @@ internal fun TerminalWithAccessibility(
                                         }
 
                                         GestureType.Scroll -> {
-                                            if (gestureCallback != null) {
+                                            val panStep = panKeyboardCoveredViewport(
+                                                autoShiftPx = currentAutoKeyboardShiftPx,
+                                                manualPanDeltaPx = manualKeyboardPanDeltaPx,
+                                                maxCoveredPx = currentRawKeyboardCoveredPx,
+                                                dragDeltaY = dragAmount.y,
+                                            )
+                                            manualKeyboardPanDeltaPx = panStep.newManualPanDeltaPx
+                                            val remainingDragY = panStep.leftoverDragDeltaY
+                                            if (remainingDragY != 0f && gestureCallback != null) {
                                                 val rowQuantumMode =
                                                     vertSwipeMode == SingleTouchSwipeMode.TrackFingerByRowHeight
                                                 val quantum = if (rowQuantumMode) baseCharHeight else callbackScrollThreshold
-                                                accumulatedScrollY += dragAmount.y
+                                                accumulatedScrollY += remainingDragY
                                                 while (kotlin.math.abs(accumulatedScrollY) >= quantum) {
                                                     val draggedUp = accumulatedScrollY < 0
                                                     accumulatedScrollY += if (draggedUp) quantum else -quantum
@@ -3073,9 +3115,9 @@ internal fun TerminalWithAccessibility(
                                                         }
                                                     }
                                                 }
-                                            } else {
+                                            } else if (remainingDragY != 0f) {
                                                 // No callback: smooth pixel-level scrollback
-                                                val newOffset = (scrollOffset.value + dragAmount.y)
+                                                val newOffset = (scrollOffset.value + remainingDragY)
                                                     .coerceIn(0f, maxScroll)
                                                 coroutineScope.launch {
                                                     scrollOffset.snapTo(newOffset)
@@ -4521,6 +4563,37 @@ internal fun effectiveKeyboardCoveredShiftPx(
     if (baseShiftPx <= 0f) return 0f
     val overflowPx = (scrollOffsetPx - scrollbackMaxPx).coerceAtLeast(0f)
     return (baseShiftPx - overflowPx).coerceAtLeast(0f)
+}
+
+/**
+ * Step result for bidirectional viewport panning across `[0, maxCoveredPx]`
+ * when an un-reflowed grid (e.g. single-pane `tmux` or `Resize terminal for
+ * keyboard = Off`) is partially covered by the soft keyboard (#936).
+ */
+internal data class KeyboardViewportPanStep(
+    val newManualPanDeltaPx: Float,
+    val leftoverDragDeltaY: Float,
+)
+
+internal fun panKeyboardCoveredViewport(
+    autoShiftPx: Float,
+    manualPanDeltaPx: Float,
+    maxCoveredPx: Float,
+    dragDeltaY: Float,
+): KeyboardViewportPanStep {
+    if (maxCoveredPx <= 0f || dragDeltaY == 0f) {
+        return KeyboardViewportPanStep(
+            newManualPanDeltaPx = if (maxCoveredPx <= 0f) 0f else manualPanDeltaPx,
+            leftoverDragDeltaY = dragDeltaY,
+        )
+    }
+    val currentShift = (autoShiftPx + manualPanDeltaPx).coerceIn(0f, maxCoveredPx)
+    val nextShift = (currentShift - dragDeltaY).coerceIn(0f, maxCoveredPx)
+    val consumedDragY = currentShift - nextShift
+    return KeyboardViewportPanStep(
+        newManualPanDeltaPx = nextShift - autoShiftPx,
+        leftoverDragDeltaY = dragDeltaY - consumedDragY,
+    )
 }
 
 /**
