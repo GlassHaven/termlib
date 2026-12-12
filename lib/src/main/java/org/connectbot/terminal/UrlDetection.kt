@@ -8,8 +8,15 @@ package org.connectbot.terminal
 
 private val TRAILING_DETECTED_URL_PUNCTUATION = setOf('.', ',', ';', ':', '!')
 
-/** True if the character commonly appears in URLs. */
-internal fun Char.isUrlSafe(): Boolean = isLetterOrDigit() || this in "/:@!$&'()*+,;=-._~%?#[]"
+/**
+ * True if the character commonly appears in URLs.
+ *
+ * Quotes are deliberately excluded (#791): prose wraps URLs in `'` and `"`
+ * far more often than a URL contains one. RFC 3986 does allow `'` as a
+ * sub-delim, but real-world URLs carrying it are rarer than quoted-URL prose;
+ * same trade-off the blob detector already makes for `()[]{}`.
+ */
+internal fun Char.isUrlSafe(): Boolean = isLetterOrDigit() || this in "/:@!$&()*+,;=-._~%?#[]"
 
 internal fun Char.isUrlPrefixDecoration(): Boolean = this in "|│├└┌┬┼`>•●⎿\""
 

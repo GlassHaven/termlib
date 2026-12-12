@@ -82,6 +82,41 @@ class HavenUrlRegressionTest {
         assertNull(state.getHyperlinkUrlAt(row = 0, col = 35, autoDetectUrls = true))
     }
 
+    // --- Quote terminators (#791) ---
+
+    @Test
+    fun `single-quoted url ends before the quote`() {
+        val state = screenState(80, "echo 'https://example.com/path' done")
+        val url = state.getHyperlinkUrlAt(row = 0, col = 10, autoDetectUrls = true)
+        assertEquals("https://example.com/path", url)
+    }
+
+    @Test
+    fun `double-quoted url ends before the quote`() {
+        val state = screenState(80, """echo "https://example.com/path" done""")
+        val url = state.getHyperlinkUrlAt(row = 0, col = 10, autoDetectUrls = true)
+        assertEquals("https://example.com/path", url)
+    }
+
+    @Test
+    fun `bare domain followed by quote ends before the quote`() {
+        val state = screenState(80, "visit example.com' today")
+        val url = state.getHyperlinkUrlAt(row = 0, col = 8, autoDetectUrls = true)
+        assertEquals("example.com", url)
+    }
+
+    /**
+     * The accepted trade-off (#791): RFC 3986 allows `'` inside a URL, but
+     * quoted-URL prose is far more common than URLs carrying one. The same
+     * trade-off the blob detector already makes for `()[]{}`.
+     */
+    @Test
+    fun `apostrophe inside a url path truncates the link`() {
+        val state = screenState(80, "see https://example.com/it's-here ok")
+        val url = state.getHyperlinkUrlAt(row = 0, col = 10, autoDetectUrls = true)
+        assertEquals("https://example.com/it", url)
+    }
+
     // --- REGRESSION: bug from #78 review ---
 
     /**

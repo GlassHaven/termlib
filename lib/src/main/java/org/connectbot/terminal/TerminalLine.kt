@@ -184,7 +184,9 @@ internal data class TerminalLine(
          */
         internal val URL_REGEX = Regex(
             // Scheme URLs: http(s)://... or ftp://...
-            """(?:https?://|ftp://)[^\s<>"{}|\\^`\[\]]+""" +
+            // Quotes terminate the match: prose wraps URLs in `"` and `'`
+            // far more often than a URL contains one (#791).
+            """(?:https?://|ftp://)[^\s<>"'{}|\\^`\[\]]+""" +
                 // Bare domains with common TLDs, optional :port and /path.
                 // Negative lookbehind rejects matches starting mid-URL-token (e.g.
                 // `%2Fwww.googleapis.com` inside a wrapped percent-encoded query).
@@ -199,9 +201,9 @@ internal data class TerminalLine(
                 // word-like after it is fine — trimDetectedUrl drops it. (#385)
                 """(?![a-zA-Z0-9-]|\.[a-zA-Z0-9])""" +
                 """(?::\d{1,5})?""" +
-                """(?:/[^\s<>"{}|\\^`\[\]]*)?""" +
+                """(?:/[^\s<>"'{}|\\^`\[\]]*)?""" +
                 // IP:port (e.g. 192.168.1.1:8080) — require port to avoid matching version numbers
-                """|(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}(?:/[^\s<>"{}|\\^`\[\]]*)?""",
+                """|(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}(?:/[^\s<>"'{}|\\^`\[\]]*)?""",
         )
 
         /**

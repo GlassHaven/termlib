@@ -503,8 +503,12 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
      * as terminators even though [TerminalLine.URL_REGEX] allows them
      * through, because log output like "Bash(curl URL)" is much more
      * common than Wikipedia-style URLs containing balanced parens.
+     *
+     * Quotes are excluded too (#791) — [Char.isUrlSafe] already dropped
+     * `'`, and a blob run must not resurrect it or the two detectors
+     * disagree about where the URL ends.
      */
-    private fun Char.isBlobUrlSafe(): Boolean = isLetterOrDigit() || this in "/:@!$&'*+,;=-._~%?#"
+    private fun Char.isBlobUrlSafe(): Boolean = isLetterOrDigit() || this in "/:@!$&*+,;=-._~%?#"
 
     companion object {
         private val ANCHORS = listOf("https://", "http://", "ftp://")
