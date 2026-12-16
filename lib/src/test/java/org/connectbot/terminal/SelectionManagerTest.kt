@@ -1027,6 +1027,25 @@ class SelectionManagerTest {
         assertFalse(selectionManager.isRowSoftWrapped(wrapped, 2))
     }
 
+    @Test
+    fun testSnapshotSelectionHelperMatchesLiveIsCellSelected() {
+        val snapshot = makeTwoLineSnapshot("abcdef", "ghijkl")
+        selectionManager.startSelection(0, 2, cols = 6, mode = SelectionMode.CHARACTER, snapshot = snapshot)
+        selectionManager.updateSelection(1, 3)
+        val range = selectionManager.selectionRange!!
+        val mode = selectionManager.mode
+
+        for (r in 0..1) {
+            for (c in 0 until 6) {
+                assertEquals(
+                    "Mismatch at ($r,$c)",
+                    selectionManager.isCellSelected(r, c, snapshot.lines[r]),
+                    selectionManager.isCellSelected(range, mode, r, c, snapshot.lines[r]),
+                )
+            }
+        }
+    }
+
     private fun makeTwoLineSnapshot(first: String, second: String): TerminalSnapshot {
         val cols = maxOf(first.length, second.length)
         val lines = listOf(first, second).mapIndexed { i, t ->

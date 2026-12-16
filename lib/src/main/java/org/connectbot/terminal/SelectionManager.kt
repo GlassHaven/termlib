@@ -897,30 +897,43 @@ internal class SelectionManager {
 
     fun isCellSelected(row: Int, col: Int, line: TerminalLine? = null): Boolean {
         val range = selectionRange ?: return false
-        return when (mode) {
-            SelectionMode.LINE -> {
-                val minRow = minOf(range.startRow, range.endRow)
-                val maxRow = maxOf(range.startRow, range.endRow)
-                val pane = range.pane
-                val column = if (pane != null && line != null) line.columnOf(col) else col
-                row in minRow..maxRow && (pane == null || column in pane.left..pane.right)
-            }
+        return isCellSelected(range, mode, row, col, line)
+    }
 
-            SelectionMode.CHARACTER, SelectionMode.WORD -> {
-                val pane = range.pane
-                if (pane != null && line != null) {
-                    // [col] is the renderer's cell index; the pane is in columns.
-                    // Trailing blanks stop at the pane's own text, not the next pane's.
-                    val column = line.columnOf(col)
-                    if (column > lastContentColumnInPane(line, pane)) return false
-                    return range.contains(row, column)
-                }
-                if (line != null && col > lastContentCol(line)) return false
-                range.contains(row, col)
-            }
-
-            SelectionMode.NONE -> false
+    /**
+     * Evaluate selection membership against an already-snapshotted [range] and
+     * [selectionMode] so render loops do one Compose state read per frame
+     * rather than per cell.
+     */
+    fun isCellSelected(
+        range: SelectionRange,
+        selectionMode: SelectionMode,
+        row: Int,
+        col: Int,
+        line: TerminalLine? = null,
+    ): Boolean = when (selectionMode) {
+        SelectionMode.LINE -> {
+            val minRow = minOf(range.startRow, range.endRow)
+            val maxRow = maxOf(range.startRow, range.endRow)
+            val pane = range.pane
+            val column = if (pane != null && line != null) line.columnOf(col) else col
+            row in minRow..maxRow && (pane == null || column in pane.left..pane.right)
         }
+
+        SelectionMode.CHARACTER, SelectionMode.WORD -> {
+            val pane = range.pane
+            if (pane != null && line != null) {
+                // [col] is the renderer's cell index; the pane is in columns.
+                // Trailing blanks stop at the pane's own text, not the next pane's.
+                val column = line.columnOf(col)
+                if (column > lastContentColumnInPane(line, pane)) return false
+                return range.contains(row, column)
+            }
+            if (line != null && col > lastContentCol(line)) return false
+            range.contains(row, col)
+        }
+
+        SelectionMode.NONE -> false
     }
 }
 

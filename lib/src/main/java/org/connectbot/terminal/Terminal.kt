@@ -1022,24 +1022,25 @@ internal fun TerminalWithAccessibility(
         }
     }
 
-    // Cursor blink animation
-    LaunchedEffect(
-        screenState.snapshot.cursorVisible,
-        screenState.snapshot.cursorBlink,
-        screenState.snapshot.cursorRow,
-        screenState.snapshot.cursorCol,
-    ) {
-        if (screenState.snapshot.cursorVisible) {
-            cursorBlinkVisible = true
-            if (screenState.snapshot.cursorBlink) {
-                // Show cursor immediately when it moves or becomes visible
-                while (true) {
-                    delay(CURSOR_BLINK_RATE_MS)
-                    cursorBlinkVisible = !cursorBlinkVisible
+    // Cursor blink animation: observe via snapshotFlow so cursor moves do not
+    // recompose the entire TerminalWithAccessibility composable.
+    LaunchedEffect(terminalEmulator) {
+        snapshotFlow {
+            val s = screenState.snapshot
+            CursorBlinkKey(s.cursorVisible, s.cursorBlink, s.cursorRow, s.cursorCol)
+        }.collectLatest { state ->
+            if (state.visible) {
+                cursorBlinkVisible = true
+                if (state.blink) {
+                    // Show cursor immediately when it moves or becomes visible
+                    while (true) {
+                        delay(CURSOR_BLINK_RATE_MS)
+                        cursorBlinkVisible = !cursorBlinkVisible
+                    }
                 }
+            } else {
+                cursorBlinkVisible = false
             }
-        } else {
-            cursorBlinkVisible = false
         }
     }
 
@@ -3530,6 +3531,8 @@ internal fun TerminalWithAccessibility(
                 // back (see keyboardCoveredPx). 0 when the keyboard is hidden,
                 // so this is a no-op then. (#206)
                 translate(top = -keyboardCoveredPx) {
+                    val activeSelection = selectionManager.selectionRange
+                    val activeSelectionMode = if (activeSelection != null) selectionManager.mode else SelectionMode.NONE
                     // Draw each line. Visual URL underlines read the same
                     // sequence-cached URL grid used by tap-to-open
                     // ([TerminalScreenState.getDetectedUrlRow]) so text after an
@@ -3552,6 +3555,8 @@ internal fun TerminalWithAccessibility(
                             defaultFg = foregroundColor,
                             defaultBg = backgroundColor,
                             selectionManager = selectionManager,
+                            selectionRange = activeSelection,
+                            selectionMode = activeSelectionMode,
                             autoDetectUrls = terminalEmulator.autoDetectUrls,
                             selectionBackgroundColor = selectionBackgroundColor,
                             selectionForegroundColor = selectionForegroundColor,
@@ -3995,11 +4000,17 @@ private fun DrawScope.drawLine(
     defaultFg: Color,
     defaultBg: Color,
     selectionManager: SelectionManager,
+    selectionRange: SelectionRange? = selectionManager.selectionRange,
+    selectionMode: SelectionMode = if (selectionRange != null) selectionManager.mode else SelectionMode.NONE,
     autoDetectUrls: Boolean = false,
     selectionBackgroundColor: Color = Color(0xFFB3D7FF),
     selectionForegroundColor: Color = Color.Black,
 ) {
     val y = row * charHeight
+    val rowSelectionRange = selectionRange?.takeIf {
+        selectionMode != SelectionMode.NONE &&
+            row in minOf(it.startRow, it.endRow)..maxOf(it.startRow, it.endRow)
+    }
 
     // Inline images (#583): placements layered below the default background
     // show through rows whose cells keep the default background, and their
@@ -4025,7 +4036,8 @@ private fun DrawScope.drawLine(
         val cellWidth = charWidth * cell.width
 
         // Check if this cell is selected
-        val isSelected = selectionManager.isCellSelected(row, col, line)
+        val isSelected = rowSelectionRange != null &&
+            selectionManager.isCellSelected(rowSelectionRange, selectionMode, row, col, line)
 
         // Determine background colors (handle reverse video and selection)
         val bgColor = if (cell.reverse) cell.fgColor else cell.bgColor
@@ -4057,6 +4069,8 @@ private fun DrawScope.drawLine(
         baselineY = y + charBaseline,
         textPaint = textPaint,
         selectionManager = selectionManager,
+        selectionRange = rowSelectionRange,
+        selectionMode = selectionMode,
         autoDetectUrls = autoDetectUrls,
         selectionForegroundColor = selectionForegroundColor,
     ) { underlineStyle, x, cellWidth, fgColor ->
@@ -4135,6 +4149,8 @@ internal fun drawTerminalLineText(
     selectionManager: SelectionManager?,
     autoDetectUrls: Boolean,
     selectionForegroundColor: Color,
+    selectionRange: SelectionRange? = selectionManager?.selectionRange,
+    selectionMode: SelectionMode = if (selectionRange != null && selectionManager != null) selectionManager.mode else SelectionMode.NONE,
     onFancyUnderline: ((underlineStyle: Int, x: Float, width: Float, color: Color) -> Unit)? = null,
 ) {
     val cells = line.cells
@@ -4209,7 +4225,8 @@ internal fun drawTerminalLineText(
             continue
         }
 
-        val isSelected = selectionManager?.isCellSelected(row, col, line) == true
+        val isSelected = selectionRange != null &&
+            selectionManager?.isCellSelected(selectionRange, selectionMode, row, col, line) == true
         val isHyperlink = isRenderedHyperlinkCell(
             line = line,
             col = col,
@@ -4859,6 +4876,8 @@ private fun MagnifyingGlass(
                     val centerRow = ((position.y + keyboardCoveredPx) / baseCharHeight).toInt().coerceIn(0, screenState.snapshot.rows - 1)
 
                     // Draw a few rows around the touch point
+                    val activeSelection = selectionManager.selectionRange
+                    val activeSelectionMode = if (activeSelection != null) selectionManager.mode else SelectionMode.NONE
                     for (rowOffset in -MAGNIFIER_ROW_RANGE..MAGNIFIER_ROW_RANGE) {
                         val row = (centerRow + rowOffset).coerceIn(0, screenState.snapshot.rows - 1)
                         val line = screenState.getVisibleLine(row)
@@ -4874,6 +4893,8 @@ private fun MagnifyingGlass(
                             defaultFg = foregroundColor,
                             defaultBg = backgroundColor,
                             selectionManager = selectionManager,
+                            selectionRange = activeSelection,
+                            selectionMode = activeSelectionMode,
                             autoDetectUrls = autoDetectUrls,
                             selectionBackgroundColor = selectionBackgroundColor,
                             selectionForegroundColor = selectionForegroundColor,
@@ -5290,3 +5311,10 @@ internal fun updateMaxAvailableHeight(
         currentMaxHeight
     }
 }
+
+private data class CursorBlinkKey(
+    val visible: Boolean,
+    val blink: Boolean,
+    val row: Int,
+    val col: Int,
+)
