@@ -264,6 +264,8 @@ internal fun isNonRenderingFormatCodepoint(codepoint: Int): Boolean = when (code
     else -> false
 }
 
+private val ASCII_CHAR_STRINGS: Array<String> = Array(128) { it.toChar().toString() }
+
 internal fun TerminalLine.Cell.renderableText(): String? {
     if (isImagePlaceholder) return null
     if (combiningChars.isEmpty()) {
@@ -271,7 +273,7 @@ internal fun TerminalLine.Cell.renderableText(): String? {
         if (c == ' ' || c == '\u0000' || isNonRenderingFormatCodepoint(c.code)) {
             return null
         }
-        return c.toString()
+        return if (c.code < ASCII_CHAR_STRINGS.size) ASCII_CHAR_STRINGS[c.code] else c.toString()
     }
 
     var needsFilter = char == '\u0000' || char.isHighSurrogate() || isNonRenderingFormatCodepoint(char.code)

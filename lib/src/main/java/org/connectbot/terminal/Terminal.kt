@@ -60,6 +60,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -1118,33 +1119,24 @@ internal fun TerminalWithAccessibility(
 
     // Scroll animation state
     val scrollOffset = remember(terminalEmulator) { Animatable(0f) }
-    val scrollbackMaxPx = remember(screenState.snapshot.scrollback.size, baseCharHeight) {
-        screenState.snapshot.scrollback.size * baseCharHeight
+    // Keep snapshot/scrollback reads inside derivedStateOf + snapshotFlow so
+    // streaming PTY output only triggers Canvas draw/scroll work, never
+    // recomposing TerminalWithAccessibility on every line.
+    val scrollbackMaxPxState = remember(screenState, currentCharHeight) {
+        derivedStateOf { screenState.snapshot.scrollback.size * currentCharHeight.value }
     }
-    // Extra vertical pan distance while the soft keyboard covers the bottom of
-    // the un-reflowed grid (#911, #936): lets swipes pan bidirectionally across
-    // the full `[0, rawKeyboardCoveredPx]` window before forwarding overflow
-    // travel to scrollback or remote mouse/arrow scroll.
-    var keyboardShiftMaxPx by remember(terminalEmulator) { mutableFloatStateOf(0f) }
+    val keyboardShiftMaxState = remember(terminalEmulator) { mutableFloatStateOf(0f) }
     var manualKeyboardPanDeltaPx by remember(terminalEmulator) { mutableFloatStateOf(0f) }
-    val maxScroll = remember(scrollbackMaxPx, keyboardShiftMaxPx) {
-        scrollbackMaxPx + keyboardShiftMaxPx
+    val currentMaxScroll = remember(scrollbackMaxPxState, keyboardShiftMaxState) {
+        derivedStateOf { scrollbackMaxPxState.value + keyboardShiftMaxState.floatValue }
     }
-
-    // #478: same trap as the char metrics above. The gesture handler is
-    // pointerInput(terminalEmulator, gestureCallback), which does NOT restart on
-    // a font-size change, so a plain capture of maxScroll stays at its pre-zoom
-    // value for the life of that coroutine. Every scroll then clamps to the old
-    // limit, and the scrollback a zoom just created cannot be reached —
-    // intermittently, because anything that changes gestureCallback (entering
-    // mouse mode, the alt screen) restarts the handler and silently fixes it
-    // until the next zoom.
-    val currentMaxScroll = rememberUpdatedState(maxScroll)
     // Mutable holder avoids recomposition for every indirect touchpad MOVE.
     val indirectSwipeAccumY = remember(terminalEmulator) { floatArrayOf(0f) }
     val interopTwoFingerLastY = remember(terminalEmulator) { floatArrayOf(Float.NaN) }
-    LaunchedEffect(maxScroll) {
-        scrollOffset.updateBounds(0f, maxScroll)
+    LaunchedEffect(currentMaxScroll, scrollOffset) {
+        snapshotFlow { currentMaxScroll.value }.collect { bound ->
+            scrollOffset.updateBounds(0f, bound)
+        }
     }
 
     // Selection manager
@@ -1322,7 +1314,7 @@ internal fun TerminalWithAccessibility(
     }
 
     // Scroll controller implementation
-    val scrollController = remember(screenState, scrollOffset, scope, maxScroll) {
+    val scrollController = remember(screenState, scrollOffset, scope) {
         object : ScrollController {
             override val scrollbackPosition: Int
                 get() = screenState.scrollbackPosition
@@ -1340,7 +1332,7 @@ internal fun TerminalWithAccessibility(
             override fun scrollToTop() {
                 screenState.scrollToTop()
                 scope.launch {
-                    scrollOffset.snapTo(maxScroll)
+                    scrollOffset.snapTo(currentMaxScroll.value)
                 }
             }
 
@@ -1349,7 +1341,7 @@ internal fun TerminalWithAccessibility(
                     .coerceIn(0, maxScrollback)
                 screenState.scrollBy(newPosition - screenState.scrollbackPosition)
                 scope.launch {
-                    scrollOffset.snapTo(newPosition * baseCharHeight)
+                    scrollOffset.snapTo(newPosition * currentCharHeight.value)
                 }
             }
         }
@@ -1603,11 +1595,15 @@ internal fun TerminalWithAccessibility(
         // (e.g. tmux's scroll/copy-mode indicator) off the top.
         val effectiveMaxAvailableHeight =
             if (keyboardHiddenHeightPx > 0) keyboardHiddenHeightPx else maxAvailableHeight
-        val reflowToKeyboard = shouldReflowToKeyboard(
-            altScreen = screenState.snapshot.altScreen,
-            reflowOnKeyboard = reflowOnKeyboard,
-            allowAltScreenReflow = allowAltScreenKeyboardReflow,
-        )
+        val reflowToKeyboard by remember(screenState, reflowOnKeyboard, allowAltScreenKeyboardReflow) {
+            derivedStateOf {
+                shouldReflowToKeyboard(
+                    altScreen = screenState.snapshot.altScreen,
+                    reflowOnKeyboard = reflowOnKeyboard,
+                    allowAltScreenReflow = allowAltScreenKeyboardReflow,
+                )
+            }
+        }
         val sizingHeight = if (reflowToKeyboard) availableHeight else effectiveMaxAvailableHeight
 
         // Resize terminal when the sizing dimensions change. On the primary
@@ -1760,13 +1756,16 @@ internal fun TerminalWithAccessibility(
         // through lines 1..3 (#717).
         var touchScrollActive by remember { mutableStateOf(false) }
 
-        LaunchedEffect(screenState.snapshot.lines.size, screenState.snapshot.scrollback.size) {
-            val pos = screenState.scrollbackPosition
-            if (pos in 1..3 && !scrollOffset.isRunning && !touchScrollActive) {
-                // Small drift — snap back to bottom
-                screenState.scrollToBottom()
-                scrollOffset.snapTo(0f)
-            }
+        LaunchedEffect(screenState, scrollOffset) {
+            snapshotFlow { screenState.snapshot.lines.size to screenState.snapshot.scrollback.size }
+                .collect {
+                    val pos = screenState.scrollbackPosition
+                    if (pos in 1..3 && !scrollOffset.isRunning && !touchScrollActive) {
+                        // Small drift — snap back to bottom
+                        screenState.scrollToBottom()
+                        scrollOffset.snapTo(0f)
+                    }
+                }
         }
 
         // Sync scrollOffset when scrollbackPosition changes externally (but not during user scrolling)
@@ -1779,14 +1778,17 @@ internal fun TerminalWithAccessibility(
         // event (~10x the finger), which is the runaway-scroll bug. A real
         // external move (scroll controller, keyboard reset, output shift) puts
         // the offset a whole line or more away — only then reconcile.
-        LaunchedEffect(screenState.scrollbackPosition) {
-            val targetOffset = screenState.scrollbackPosition * baseCharHeight
-            if (!scrollOffset.isRunning &&
-                !touchScrollActive &&
-                scrollOffset.value <= scrollbackMaxPx &&
-                kotlin.math.abs(scrollOffset.value - targetOffset) >= baseCharHeight
-            ) {
-                scrollOffset.snapTo(targetOffset)
+        LaunchedEffect(screenState, scrollOffset) {
+            snapshotFlow { screenState.scrollbackPosition }.collect { pos ->
+                val charH = currentCharHeight.value
+                val targetOffset = pos * charH
+                if (!scrollOffset.isRunning &&
+                    !touchScrollActive &&
+                    scrollOffset.value <= scrollbackMaxPxState.value &&
+                    kotlin.math.abs(scrollOffset.value - targetOffset) >= charH
+                ) {
+                    scrollOffset.snapTo(targetOffset)
+                }
             }
         }
 
@@ -1804,16 +1806,17 @@ internal fun TerminalWithAccessibility(
         // (handleDragActive) — the gesture handler manages the anchors
         // explicitly there to avoid double-shifting.
         var lastScrollbackPos by remember { mutableIntStateOf(screenState.scrollbackPosition) }
-        LaunchedEffect(screenState.scrollbackPosition) {
-            val newPos = screenState.scrollbackPosition
-            val delta = newPos - lastScrollbackPos
-            lastScrollbackPos = newPos
-            if (delta != 0 &&
-                selectionManager.mode != SelectionMode.NONE &&
-                !selectionManager.isSelecting &&
-                !handleDragActive
-            ) {
-                selectionManager.shiftSelectionByRows(delta)
+        LaunchedEffect(screenState) {
+            snapshotFlow { screenState.scrollbackPosition }.collect { newPos ->
+                val delta = newPos - lastScrollbackPos
+                lastScrollbackPos = newPos
+                if (delta != 0 &&
+                    selectionManager.mode != SelectionMode.NONE &&
+                    !selectionManager.isSelecting &&
+                    !handleDragActive
+                ) {
+                    selectionManager.shiftSelectionByRows(delta)
+                }
             }
         }
 
@@ -1844,75 +1847,90 @@ internal fun TerminalWithAccessibility(
             } else {
                 (effectiveMaxAvailableHeight - availableHeight).coerceAtLeast(0).toFloat()
             }
-        val baseKeyboardShiftPx =
-            if (reflowToKeyboard) {
-                // PTY reflowed to the keyboard-shrunk height (resize), so the
-                // content already fits above the keyboard — no render shift,
-                // and the top status row can't be pushed off the top.
-                0f
-            } else {
-                val covered = rawKeyboardCoveredPx
-                // Bottom-most non-blank row — what the user expects pinned above
-                // the keyboard. Scanned only when a shift might apply (keyboard
-                // up, primary buffer, at the live bottom); 0 otherwise so the
-                // common keyboard-down path skips the row sweep entirely.
-                val allowAltShift = !allowAltScreenKeyboardReflow
-                val lastContentRow =
-                    if (covered <= 0f || (screenState.snapshot.altScreen && !allowAltShift) ||
-                        screenState.scrollbackPosition != 0
-                    ) {
-                        screenState.snapshot.cursorRow
-                    } else {
-                        (screenState.snapshot.rows - 1 downTo 0)
-                            .firstOrNull { screenState.getVisibleLine(it).text.isNotBlank() }
-                            ?: screenState.snapshot.cursorRow
-                    }
-                keyboardCoveredShiftPx(
-                    covered = covered,
-                    altScreen = screenState.snapshot.altScreen,
-                    scrollbackPosition = screenState.scrollbackPosition,
-                    cursorRow = screenState.snapshot.cursorRow,
-                    lastContentRow = lastContentRow,
-                    charHeight = baseCharHeight,
-                    availableHeight = availableHeight,
-                    allowAltScreenShift = allowAltShift,
+        val currentRawKeyboardCoveredPxState = rememberUpdatedState(rawKeyboardCoveredPx)
+        val currentRawKeyboardCoveredPx by currentRawKeyboardCoveredPxState
+        val currentAvailableHeightState = rememberUpdatedState(availableHeight)
+        val currentReflowToKeyboardState = rememberUpdatedState(reflowToKeyboard)
+        val baseKeyboardShiftState = remember(screenState, allowAltScreenKeyboardReflow) {
+            derivedStateOf {
+                if (currentReflowToKeyboardState.value) {
+                    0f
+                } else {
+                    val covered = currentRawKeyboardCoveredPxState.value
+                    val snap = screenState.snapshot
+                    val scrollPos = screenState.scrollbackPosition
+                    val allowAltShift = !allowAltScreenKeyboardReflow
+                    val lastContentRow =
+                        if (covered <= 0f || (snap.altScreen && !allowAltShift) || scrollPos != 0) {
+                            snap.cursorRow
+                        } else {
+                            (snap.rows - 1 downTo 0)
+                                .firstOrNull { screenState.getVisibleLineFrom(snap, scrollPos, it).text.isNotBlank() }
+                                ?: snap.cursorRow
+                        }
+                    keyboardCoveredShiftPx(
+                        covered = covered,
+                        altScreen = snap.altScreen,
+                        scrollbackPosition = scrollPos,
+                        cursorRow = snap.cursorRow,
+                        lastContentRow = lastContentRow,
+                        charHeight = currentCharHeight.value,
+                        availableHeight = currentAvailableHeightState.value,
+                        allowAltScreenShift = allowAltShift,
+                    )
+                }
+            }
+        }
+        LaunchedEffect(screenState, rawKeyboardCoveredPx <= 0f) {
+            snapshotFlow {
+                Triple(
+                    rawKeyboardCoveredPx <= 0f,
+                    screenState.snapshot.cursorRow,
+                    screenState.snapshot.cursorCol,
+                )
+            }.collect {
+                if (manualKeyboardPanDeltaPx != 0f) {
+                    manualKeyboardPanDeltaPx = 0f
+                }
+            }
+        }
+        LaunchedEffect(baseKeyboardShiftState, keyboardShiftMaxState) {
+            snapshotFlow { baseKeyboardShiftState.value }.collect { shift ->
+                if (keyboardShiftMaxState.floatValue != shift) {
+                    keyboardShiftMaxState.floatValue = shift
+                }
+            }
+        }
+        val currentAutoKeyboardShiftPxState = remember(baseKeyboardShiftState, scrollOffset, scrollbackMaxPxState) {
+            derivedStateOf {
+                effectiveKeyboardCoveredShiftPx(
+                    baseShiftPx = baseKeyboardShiftState.value,
+                    scrollOffsetPx = scrollOffset.value,
+                    scrollbackMaxPx = scrollbackMaxPxState.value,
                 )
             }
-        LaunchedEffect(
-            rawKeyboardCoveredPx <= 0f,
-            screenState.snapshot.cursorRow,
-            screenState.snapshot.cursorCol,
+        }
+        val currentKeyboardCoveredPxState = remember(
+            currentRawKeyboardCoveredPxState,
+            currentAutoKeyboardShiftPxState,
         ) {
-            if (manualKeyboardPanDeltaPx != 0f) {
-                manualKeyboardPanDeltaPx = 0f
+            derivedStateOf {
+                val covered = currentRawKeyboardCoveredPxState.value
+                if (covered <= 0f) {
+                    0f
+                } else {
+                    (currentAutoKeyboardShiftPxState.value + manualKeyboardPanDeltaPx)
+                        .coerceIn(0f, covered)
+                }
             }
         }
-        SideEffect {
-            if (keyboardShiftMaxPx != baseKeyboardShiftPx) {
-                keyboardShiftMaxPx = baseKeyboardShiftPx
-            }
-        }
-        val autoKeyboardShiftPx = effectiveKeyboardCoveredShiftPx(
-            baseShiftPx = baseKeyboardShiftPx,
-            scrollOffsetPx = scrollOffset.value,
-            scrollbackMaxPx = scrollbackMaxPx,
-        )
-        val currentRawKeyboardCoveredPx by rememberUpdatedState(rawKeyboardCoveredPx)
-        val currentAutoKeyboardShiftPx by rememberUpdatedState(autoKeyboardShiftPx)
-        val keyboardCoveredPx by rememberUpdatedState(
-            if (rawKeyboardCoveredPx <= 0f) {
-                0f
-            } else {
-                (autoKeyboardShiftPx + manualKeyboardPanDeltaPx).coerceIn(0f, rawKeyboardCoveredPx)
-            },
-        )
 
         val handleClassifiedTwoFingerSwipe: (Float, Float, Float) -> Unit = { deltaY, x, y ->
             if (deltaY == 0f) {
                 indirectSwipeAccumY[0] = 0f
             } else {
                 val panStep = panKeyboardCoveredViewport(
-                    autoShiftPx = currentAutoKeyboardShiftPx,
+                    autoShiftPx = currentAutoKeyboardShiftPxState.value,
                     manualPanDeltaPx = manualKeyboardPanDeltaPx,
                     maxCoveredPx = currentRawKeyboardCoveredPx,
                     dragDeltaY = deltaY,
@@ -1929,7 +1947,7 @@ internal fun TerminalWithAccessibility(
                             if (scrollUp) -scrollThreshold else scrollThreshold
                         val col = (x / currentCharWidth.value).toInt()
                             .coerceIn(0, screenState.snapshot.cols - 1)
-                        val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
+                        val row = ((y + currentKeyboardCoveredPxState.value) / currentCharHeight.value).toInt()
                             .coerceIn(0, screenState.snapshot.rows - 1)
                         val consumed = gestureCallback.onScroll(col, row, scrollUp)
                         if (!consumed) {
@@ -2067,7 +2085,7 @@ internal fun TerminalWithAccessibility(
 
                             val col = (change.position.x / baseCharWidth).toInt()
                                 .coerceIn(0, screenState.snapshot.cols - 1)
-                            val row = ((change.position.y + keyboardCoveredPx) / baseCharHeight).toInt()
+                            val row = ((change.position.y + currentKeyboardCoveredPxState.value) / baseCharHeight).toInt()
                                 .coerceIn(0, screenState.snapshot.rows - 1)
                             val scrollUp = steps > 0
 
@@ -2097,7 +2115,7 @@ internal fun TerminalWithAccessibility(
                     onScrollNotches = { steps, x, y ->
                         val col = (x / currentCharWidth.value).toInt()
                             .coerceIn(0, screenState.snapshot.cols - 1)
-                        val row = ((y + keyboardCoveredPx) / currentCharHeight.value).toInt()
+                        val row = ((y + currentKeyboardCoveredPxState.value) / currentCharHeight.value).toInt()
                             .coerceIn(0, screenState.snapshot.rows - 1)
                         val scrollUp = steps > 0
                         repeat(kotlin.math.abs(steps)) {
@@ -2124,6 +2142,8 @@ internal fun TerminalWithAccessibility(
                     val baseCharWidth by currentCharWidth
                     val baseCharHeight by currentCharHeight
                     val maxScroll by currentMaxScroll
+                    val currentAutoKeyboardShiftPx by currentAutoKeyboardShiftPxState
+                    val keyboardCoveredPx by currentKeyboardCoveredPxState
                     val touchSlopSquared =
                         viewConfiguration.touchSlop * viewConfiguration.touchSlop
                     var lastMultiTouchTime = 0L
@@ -3496,6 +3516,15 @@ internal fun TerminalWithAccessibility(
                     }
                 },
         ) {
+            val cellLeftHolder = remember { arrayOf(FloatArray(0)) }
+            val underlinePaint = remember {
+                Paint().apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1f
+                    isAntiAlias = true
+                }
+            }
+            val underlinePath = remember { Path() }
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
@@ -3523,6 +3552,16 @@ internal fun TerminalWithAccessibility(
                     size = size,
                 )
 
+                val frameSnapshot = screenState.snapshot
+                val frameScrollbackPos = screenState.scrollbackPosition
+                val coveredPx = currentKeyboardCoveredPxState.value
+                val autoDetect = terminalEmulator.autoDetectUrls
+                val neededLeftSize = frameSnapshot.cols + 1
+                if (cellLeftHolder[0].size < neededLeftSize) {
+                    cellLeftHolder[0] = FloatArray(neededLeftSize)
+                }
+                val reusableCellLeft = cellLeftHolder[0]
+
                 // Shift all drawn content up by the height the soft keyboard
                 // covers so the cursor row (bottom of the keyboard-independent
                 // grid) stays visible just above the keyboard. The background
@@ -3530,7 +3569,7 @@ internal fun TerminalWithAccessibility(
                 // the whole viewport. Touch hit-testing adds the same offset
                 // back (see keyboardCoveredPx). 0 when the keyboard is hidden,
                 // so this is a no-op then. (#206)
-                translate(top = -keyboardCoveredPx) {
+                translate(top = -coveredPx) {
                     val activeSelection = selectionManager.selectionRange
                     val activeSelectionMode = if (activeSelection != null) selectionManager.mode else SelectionMode.NONE
                     // Draw each line. Visual URL underlines read the same
@@ -3538,11 +3577,13 @@ internal fun TerminalWithAccessibility(
                     // ([TerminalScreenState.getDetectedUrlRow]) so text after an
                     // explicit newline that does not continue the link is not
                     // underlined (#791).
-                    for (row in 0 until screenState.snapshot.rows) {
-                        val line = screenState.getVisibleLine(row)
+                    for (row in 0 until frameSnapshot.rows) {
+                        val line = screenState.getVisibleLineFrom(frameSnapshot, frameScrollbackPos, row)
                         val detectedUrlRow = screenState.getDetectedUrlRow(
+                            snap = frameSnapshot,
+                            scrollPos = frameScrollbackPos,
                             row = row,
-                            autoDetectUrls = terminalEmulator.autoDetectUrls,
+                            autoDetectUrls = autoDetect,
                         )
                         drawLine(
                             line = line,
@@ -3557,22 +3598,25 @@ internal fun TerminalWithAccessibility(
                             selectionManager = selectionManager,
                             selectionRange = activeSelection,
                             selectionMode = activeSelectionMode,
-                            autoDetectUrls = terminalEmulator.autoDetectUrls,
+                            autoDetectUrls = autoDetect,
                             selectionBackgroundColor = selectionBackgroundColor,
                             selectionForegroundColor = selectionForegroundColor,
+                            cellLeftBuffer = reusableCellLeft,
+                            underlinePaint = underlinePaint,
+                            underlinePath = underlinePath,
                         )
                     }
 
                     // Draw cursor (only when viewing current screen, not scrollback)
-                    if (screenState.snapshot.cursorVisible && screenState.scrollbackPosition == 0 && cursorBlinkVisible) {
+                    if (frameSnapshot.cursorVisible && frameScrollbackPos == 0 && cursorBlinkVisible) {
                         drawCursor(
-                            row = screenState.snapshot.cursorRow,
-                            col = screenState.snapshot.cursorCol,
+                            row = frameSnapshot.cursorRow,
+                            col = frameSnapshot.cursorCol,
                             charWidth = baseCharWidth,
                             charHeight = baseCharHeight,
                             foregroundColor = foregroundColor,
                             backgroundColor = backgroundColor,
-                            cursorShape = screenState.snapshot.cursorShape,
+                            cursorShape = frameSnapshot.cursorShape,
                             pendingDeadChar = composeController.pendingDeadChar,
                             charBaseline = baseCharBaseline,
                             textPaint = textPaint,
@@ -3587,12 +3631,12 @@ internal fun TerminalWithAccessibility(
                     // overlay appeared to "erase" earlier words until Enter.
                     // Gboard commits words quickly, which is why it looked fine
                     // there.
-                    if (composeMode.isActive && screenState.scrollbackPosition == 0) {
+                    if (composeMode.isActive && frameScrollbackPos == 0) {
                         drawComposeOverlay(
                             buffer = composeMode.buffer + imeComposerText,
-                            cursorRow = screenState.snapshot.cursorRow,
-                            cursorCol = screenState.snapshot.cursorCol,
-                            totalCols = screenState.snapshot.cols,
+                            cursorRow = frameSnapshot.cursorRow,
+                            cursorCol = frameSnapshot.cursorCol,
+                            totalCols = frameSnapshot.cols,
                             charWidth = baseCharWidth,
                             charHeight = baseCharHeight,
                             charBaseline = baseCharBaseline,
@@ -3605,12 +3649,12 @@ internal fun TerminalWithAccessibility(
                     // IME calls commitText() with the final selection. In compose
                     // mode the live composition is already folded into the compose
                     // overlay above.
-                    if (!composeMode.isActive && imeComposerText.isNotEmpty() && screenState.scrollbackPosition == 0) {
+                    if (!composeMode.isActive && imeComposerText.isNotEmpty() && frameScrollbackPos == 0) {
                         drawImeComposerOverlay(
                             text = imeComposerText,
-                            cursorRow = screenState.snapshot.cursorRow,
-                            cursorCol = screenState.snapshot.cursorCol,
-                            totalCols = screenState.snapshot.cols,
+                            cursorRow = frameSnapshot.cursorRow,
+                            cursorCol = frameSnapshot.cursorCol,
+                            totalCols = frameSnapshot.cols,
                             charWidth = baseCharWidth,
                             charHeight = baseCharHeight,
                             charBaseline = baseCharBaseline,
@@ -3624,7 +3668,7 @@ internal fun TerminalWithAccessibility(
                         if (range != null) {
                             // Start handle (only draw when its anchor row is in the viewport)
                             val startPosition = range.getStartPosition()
-                            if (startPosition.first in 0 until screenState.snapshot.rows) {
+                            if (startPosition.first in 0 until frameSnapshot.rows) {
                                 drawSelectionHandle(
                                     row = startPosition.first,
                                     col = startPosition.second,
@@ -3636,7 +3680,7 @@ internal fun TerminalWithAccessibility(
 
                             // End handle (only draw when its anchor row is in the viewport)
                             val endPosition = range.getEndPosition()
-                            if (endPosition.first in 0 until screenState.snapshot.rows) {
+                            if (endPosition.first in 0 until frameSnapshot.rows) {
                                 drawSelectionHandle(
                                     row = endPosition.first,
                                     col = endPosition.second,
@@ -3647,7 +3691,7 @@ internal fun TerminalWithAccessibility(
                             }
                         }
                     }
-                } // end translate(top = -keyboardCoveredPx)
+                } // end translate(top = -coveredPx)
             }
 
             if (accessibilityEnabled) {
@@ -3676,7 +3720,7 @@ internal fun TerminalWithAccessibility(
         if (showMagnifier) {
             MagnifyingGlass(
                 position = magnifierPosition,
-                keyboardCoveredPx = keyboardCoveredPx,
+                keyboardCoveredPx = currentKeyboardCoveredPxState.value,
                 screenState = screenState,
                 baseCharWidth = baseCharWidth,
                 baseCharHeight = baseCharHeight,
@@ -3721,7 +3765,7 @@ internal fun TerminalWithAccessibility(
                 // position above.
                 val buttonY = clampSelectionOverlayY(
                     rawY = endPosition.first * baseCharHeight -
-                        keyboardCoveredPx -
+                        currentKeyboardCoveredPxState.value -
                         with(density) { COPY_BUTTON_OFFSET.toPx() },
                     buttonHeightPx = with(density) { COPY_BUTTON_SIZE.toPx() },
                     availableHeight = availableHeight.toFloat(),
@@ -4005,6 +4049,9 @@ private fun DrawScope.drawLine(
     autoDetectUrls: Boolean = false,
     selectionBackgroundColor: Color = Color(0xFFB3D7FF),
     selectionForegroundColor: Color = Color.Black,
+    cellLeftBuffer: FloatArray? = null,
+    underlinePaint: Paint? = null,
+    underlinePath: Path? = null,
 ) {
     val y = row * charHeight
     val rowSelectionRange = selectionRange?.takeIf {
@@ -4012,27 +4059,29 @@ private fun DrawScope.drawLine(
             row in minOf(it.startRow, it.endRow)..maxOf(it.startRow, it.endRow)
     }
 
-    // Inline images (#583): placements layered below the default background
-    // show through rows whose cells keep the default background, and their
-    // portions under cells carrying their own colour are covered row by row
-    // in the background pass below. Splitting background rectangles from the
-    // text pass also gives the over-background band a clean slot between
-    // them, matching the two-pass raster upstream uses.
-    val behindBackground = line.images.filter { it.z < -1_073_741_824 }
-    behindBackground.forEach { it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight) }
+    val images = line.images
+    if (images.isNotEmpty()) {
+        val nativeCanvas = drawContext.canvas.nativeCanvas
+        for (i in images.indices) {
+            val img = images[i]
+            if (img.z < -1_073_741_824) img.draw(nativeCanvas, row, charWidth, charHeight)
+        }
+    }
 
-    // Per-column left edges, computed once for both passes. A shared mutable
-    // running offset made the text pass start where the background pass ended
-    // when the line render was split for the image bands — every glyph drew
-    // past the viewport's right edge and text vanished while cell colours
-    // stayed put. Both passes read this one array instead.
-    val cellLeft = FloatArray(line.cells.size + 1)
-    for (i in line.cells.indices) {
-        cellLeft[i + 1] = cellLeft[i] + charWidth * line.cells[i].width
+    val cells = line.cells
+    val cellLeft = if (cellLeftBuffer != null && cellLeftBuffer.size >= cells.size + 1) {
+        cellLeftBuffer
+    } else {
+        FloatArray(cells.size + 1)
+    }
+    cellLeft[0] = 0f
+    for (i in cells.indices) {
+        cellLeft[i + 1] = cellLeft[i] + charWidth * cells[i].width
     }
 
     // Background rectangles
-    line.cells.forEachIndexed { col, cell ->
+    for (col in cells.indices) {
+        val cell = cells[col]
         val cellWidth = charWidth * cell.width
 
         // Check if this cell is selected
@@ -4053,9 +4102,12 @@ private fun DrawScope.drawLine(
         }
     }
 
-    // Inline images drawn above the background rectangles but below the text
-    line.images.filter { it.z in -1_073_741_824 until 0 }.forEach {
-        it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight)
+    if (images.isNotEmpty()) {
+        val nativeCanvas = drawContext.canvas.nativeCanvas
+        for (i in images.indices) {
+            val img = images[i]
+            if (img.z in -1_073_741_824 until 0) img.draw(nativeCanvas, row, charWidth, charHeight)
+        }
     }
 
     // Text
@@ -4080,6 +4132,7 @@ private fun DrawScope.drawLine(
                 y = y + charBaseline,
                 width = cellWidth,
                 color = fgColor,
+                paint = underlinePaint,
             )
         } else if (underlineStyle == 3) {
             drawCurlyUnderline(
@@ -4088,12 +4141,19 @@ private fun DrawScope.drawLine(
                 width = cellWidth,
                 charWidth = charWidth,
                 color = fgColor,
+                paint = underlinePaint,
+                reusablePath = underlinePath,
             )
         }
     }
 
-    // Inline images drawn above the text pass
-    line.images.filter { it.z >= 0 }.forEach { it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight) }
+    if (images.isNotEmpty()) {
+        val nativeCanvas = drawContext.canvas.nativeCanvas
+        for (i in images.indices) {
+            val img = images[i]
+            if (img.z >= 0) img.draw(nativeCanvas, row, charWidth, charHeight)
+        }
+    }
 }
 
 internal const val TERMINAL_FONT_FEATURE_SETTINGS = "\"calt\" 1, \"liga\" 1, \"clig\" 1"
@@ -4168,6 +4228,16 @@ internal fun drawTerminalLineText(
     var runHasFancyUnderline = false
     var runBuilder: StringBuilder? = null
     val advanceTolerance = maxOf(0.75f, charWidth * 0.04f)
+    val checkHyperlinks = line.semanticSegments.isNotEmpty() ||
+        !detectedUrlRow.isNullOrEmpty() ||
+        (detectedUrlRow == null && autoDetectUrls)
+
+    var paintInitialized = false
+    var lastPaintFgArgb = 0
+    var lastPaintBold = false
+    var lastPaintItalic = false
+    var lastPaintUnderline = false
+    var lastPaintStrike = false
 
     fun applyPaintStyle(
         fgArgb: Int,
@@ -4176,11 +4246,27 @@ internal fun drawTerminalLineText(
         singleUnderline: Boolean,
         strike: Boolean,
     ) {
-        textPaint.color = fgArgb
-        textPaint.isFakeBoldText = bold
-        textPaint.textSkewX = if (italic) -0.25f else 0f
-        textPaint.isUnderlineText = singleUnderline
-        textPaint.isStrikeThruText = strike
+        if (!paintInitialized || fgArgb != lastPaintFgArgb) {
+            textPaint.color = fgArgb
+            lastPaintFgArgb = fgArgb
+        }
+        if (!paintInitialized || bold != lastPaintBold) {
+            textPaint.isFakeBoldText = bold
+            lastPaintBold = bold
+        }
+        if (!paintInitialized || italic != lastPaintItalic) {
+            textPaint.textSkewX = if (italic) -0.25f else 0f
+            lastPaintItalic = italic
+        }
+        if (!paintInitialized || singleUnderline != lastPaintUnderline) {
+            textPaint.isUnderlineText = singleUnderline
+            lastPaintUnderline = singleUnderline
+        }
+        if (!paintInitialized || strike != lastPaintStrike) {
+            textPaint.isStrikeThruText = strike
+            lastPaintStrike = strike
+        }
+        paintInitialized = true
     }
 
     fun flushRun() {
@@ -4227,7 +4313,7 @@ internal fun drawTerminalLineText(
 
         val isSelected = selectionRange != null &&
             selectionManager?.isCellSelected(selectionRange, selectionMode, row, col, line) == true
-        val isHyperlink = isRenderedHyperlinkCell(
+        val isHyperlink = checkHyperlinks && isRenderedHyperlinkCell(
             line = line,
             col = col,
             detectedUrlRow = detectedUrlRow,
@@ -4298,22 +4384,26 @@ private fun DrawScope.drawDoubleUnderline(
     y: Float,
     width: Float,
     color: Color,
+    paint: Paint? = null,
 ) {
-    val paint = Paint().apply {
+    val activePaint = (
+        paint ?: Paint().apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f
+            isAntiAlias = true
+        }
+        ).apply {
         this.color = color.toArgb()
-        style = Paint.Style.STROKE
-        strokeWidth = 1f
-        isAntiAlias = true
     }
 
     val baseY = y + 2f
     val canvas = drawContext.canvas.nativeCanvas
 
     // Draw first line
-    canvas.drawLine(x, baseY, x + width, baseY, paint)
+    canvas.drawLine(x, baseY, x + width, baseY, activePaint)
 
     // Draw second line below the first
-    canvas.drawLine(x, baseY + DOUBLE_UNDERLINE_SPACING, x + width, baseY + DOUBLE_UNDERLINE_SPACING, paint)
+    canvas.drawLine(x, baseY + DOUBLE_UNDERLINE_SPACING, x + width, baseY + DOUBLE_UNDERLINE_SPACING, activePaint)
 }
 
 /**
@@ -4333,8 +4423,10 @@ private fun DrawScope.drawCurlyUnderline(
     width: Float,
     charWidth: Float,
     color: Color,
+    paint: Paint? = null,
+    reusablePath: Path? = null,
 ) {
-    val path = Path()
+    val path = (reusablePath ?: Path()).apply { reset() }
     val wavelength = charWidth / CURLY_UNDERLINE_CYCLES_PER_CHAR
     val amplitude = CURLY_UNDERLINE_AMPLITUDE
     val halfWave = wavelength / 2
@@ -4360,15 +4452,20 @@ private fun DrawScope.drawCurlyUnderline(
         goingDown = !goingDown
     }
 
-    // Draw the path
-    drawContext.canvas.nativeCanvas.drawPath(
-        path,
-        Paint().apply {
-            this.color = color.toArgb()
+    val activePaint = (
+        paint ?: Paint().apply {
             style = Paint.Style.STROKE
             strokeWidth = 1f
             isAntiAlias = true
-        },
+        }
+        ).apply {
+        this.color = color.toArgb()
+    }
+
+    // Draw the path
+    drawContext.canvas.nativeCanvas.drawPath(
+        path,
+        activePaint,
     )
 }
 

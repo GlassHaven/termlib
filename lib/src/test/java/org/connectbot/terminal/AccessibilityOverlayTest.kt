@@ -16,13 +16,20 @@
  */
 package org.connectbot.terminal
 
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows
 
 @RunWith(AndroidJUnit4::class)
 class AccessibilityOverlayTest {
@@ -131,5 +138,27 @@ class AccessibilityOverlayTest {
                 composeTestRule.onNodeWithText("Line $i", substring = true).assertExists()
             }
         }
+    }
+
+    @Test
+    fun testScreenReaderAccessibilityDetectionIgnoresNonSpokenServices() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val shadow = Shadows.shadowOf(am)
+
+        shadow.setEnabled(true)
+        shadow.setTouchExplorationEnabled(false)
+        shadow.setEnabledAccessibilityServiceList(emptyList())
+        assertFalse(isScreenReaderAccessibilityActive(am))
+
+        shadow.setTouchExplorationEnabled(true)
+        assertTrue(isScreenReaderAccessibilityActive(am))
+
+        shadow.setTouchExplorationEnabled(false)
+        val spokenInfo = AccessibilityServiceInfo().apply {
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_SPOKEN
+        }
+        shadow.setEnabledAccessibilityServiceList(listOf(spokenInfo))
+        assertTrue(isScreenReaderAccessibilityActive(am))
     }
 }

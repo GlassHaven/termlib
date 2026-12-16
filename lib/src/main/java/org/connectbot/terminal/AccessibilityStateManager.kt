@@ -16,6 +16,7 @@
  */
 package org.connectbot.terminal
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.runtime.Composable
@@ -35,6 +36,9 @@ import androidx.compose.ui.platform.LocalContext
  *
  * @return State<Boolean> that tracks whether accessibility is enabled
  */
+internal fun isScreenReaderAccessibilityActive(manager: AccessibilityManager): Boolean = manager.isTouchExplorationEnabled ||
+    manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_SPOKEN).isNotEmpty()
+
 @Composable
 internal fun rememberAccessibilityState(): State<Boolean> {
     val context = LocalContext.current
@@ -44,18 +48,22 @@ internal fun rememberAccessibilityState(): State<Boolean> {
     }
 
     val accessibilityState = remember {
-        mutableStateOf(accessibilityManager.isEnabled)
+        mutableStateOf(isScreenReaderAccessibilityActive(accessibilityManager))
     }
 
     DisposableEffect(accessibilityManager) {
-        val listener = AccessibilityManager.AccessibilityStateChangeListener { enabled ->
-            accessibilityState.value = enabled
+        val update = {
+            accessibilityState.value = isScreenReaderAccessibilityActive(accessibilityManager)
         }
+        val stateListener = AccessibilityManager.AccessibilityStateChangeListener { update() }
+        val touchListener = AccessibilityManager.TouchExplorationStateChangeListener { update() }
 
-        accessibilityManager.addAccessibilityStateChangeListener(listener)
+        accessibilityManager.addAccessibilityStateChangeListener(stateListener)
+        accessibilityManager.addTouchExplorationStateChangeListener(touchListener)
 
         onDispose {
-            accessibilityManager.removeAccessibilityStateChangeListener(listener)
+            accessibilityManager.removeAccessibilityStateChangeListener(stateListener)
+            accessibilityManager.removeTouchExplorationStateChangeListener(touchListener)
         }
     }
 

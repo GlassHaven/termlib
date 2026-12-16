@@ -51,7 +51,12 @@ internal class TerminalScreenState(
     private var cachedSequenceNumber = -1L
     private var cachedScrollbackPosition = -1
     private var cachedAutoDetect = false
+    private var cachedHasAnyUrls = false
     private var cachedUrlGrid = Array(0) { arrayOfNulls<String>(0) }
+
+    private companion object {
+        val EMPTY_URL_ROW = emptyArray<String?>()
+    }
 
     /**
      * The current immutable terminal snapshot.
@@ -73,22 +78,48 @@ internal class TerminalScreenState(
     val totalLines: Int get() = snapshot.scrollback.size + snapshot.rows
 
     /**
+     * Get a line at the specified index from an already-captured [snap].
+     */
+    internal fun getLineFrom(snap: TerminalSnapshot, index: Int): TerminalLine = if (index < snap.scrollback.size) {
+        snap.scrollback[index]
+    } else {
+        val screenIndex = index - snap.scrollback.size
+        if (screenIndex in snap.lines.indices) {
+            snap.lines[screenIndex]
+        } else {
+            TerminalLine.empty(
+                row = screenIndex,
+                cols = snap.cols,
+                defaultFg = androidx.compose.ui.graphics.Color.White,
+                defaultBg = androidx.compose.ui.graphics.Color.Black,
+            )
+        }
+    }
+
+    /**
      * Get a line at the specified index, accounting for scrollback.
      *
      * @param index Line index (0 = oldest scrollback, totalLines-1 = last visible line)
      * @return The terminal line at the specified index
      */
-    fun getLine(index: Int): TerminalLine = if (index < snapshot.scrollback.size) {
-        snapshot.scrollback[index]
-    } else {
-        val screenIndex = index - snapshot.scrollback.size
-        if (screenIndex in snapshot.lines.indices) {
-            snapshot.lines[screenIndex]
+    fun getLine(index: Int): TerminalLine = getLineFrom(snapshot, index)
+
+    /**
+     * Get the visible line at [row] from already-captured [snap] and [scrollPos]
+     * without re-reading Compose mutable state.
+     */
+    internal fun getVisibleLineFrom(snap: TerminalSnapshot, scrollPos: Int, row: Int): TerminalLine {
+        if (scrollPos > 0) {
+            val total = snap.scrollback.size + snap.rows
+            val actualIndex = snap.scrollback.size - scrollPos + row
+            return getLineFrom(snap, actualIndex.coerceIn(0, total - 1))
+        }
+        return if (row in snap.lines.indices) {
+            snap.lines[row]
         } else {
-            // Return empty line if index out of bounds
             TerminalLine.empty(
-                row = screenIndex,
-                cols = snapshot.cols,
+                row = row,
+                cols = snap.cols,
                 defaultFg = androidx.compose.ui.graphics.Color.White,
                 defaultBg = androidx.compose.ui.graphics.Color.Black,
             )
@@ -101,24 +132,7 @@ internal class TerminalScreenState(
      * @param row Row in the visible viewport (0-based)
      * @return The terminal line to display at this row
      */
-    fun getVisibleLine(row: Int): TerminalLine {
-        if (scrollbackPosition > 0) {
-            // Calculate actual row in scrollback/screen
-            val actualIndex = snapshot.scrollback.size - scrollbackPosition + row
-            return getLine(actualIndex.coerceIn(0, totalLines - 1))
-        }
-        // Not scrolled - show current screen
-        return if (row in snapshot.lines.indices) {
-            snapshot.lines[row]
-        } else {
-            TerminalLine.empty(
-                row = row,
-                cols = snapshot.cols,
-                defaultFg = androidx.compose.ui.graphics.Color.White,
-                defaultBg = androidx.compose.ui.graphics.Color.Black,
-            )
-        }
-    }
+    fun getVisibleLine(row: Int): TerminalLine = getVisibleLineFrom(snapshot, scrollbackPosition, row)
 
     /**
      * Get the hyperlink URL at a visible row/col.
@@ -128,9 +142,11 @@ internal class TerminalScreenState(
      * rows by terminal wrapping or tool-added continuation prefixes.
      */
     fun getHyperlinkUrlAt(row: Int, col: Int, autoDetectUrls: Boolean = false): String? {
-        if (row !in 0 until snapshot.rows || col !in 0 until snapshot.cols) return null
+        val snap = snapshot
+        val scrollPos = scrollbackPosition
+        if (row !in 0 until snap.rows || col !in 0 until snap.cols) return null
 
-        val line = getVisibleLine(row)
+        val line = getVisibleLineFrom(snap, scrollPos, row)
         val osc8 = line.semanticSegments.firstOrNull {
             it.semanticType == SemanticType.HYPERLINK && it.contains(col)
         }?.metadata
@@ -138,14 +154,14 @@ internal class TerminalScreenState(
 
         if (!autoDetectUrls) return null
 
-        if (snapshot.sequenceNumber != cachedSequenceNumber ||
-            scrollbackPosition != cachedScrollbackPosition ||
+        if (snap.sequenceNumber != cachedSequenceNumber ||
+            scrollPos != cachedScrollbackPosition ||
             autoDetectUrls != cachedAutoDetect
         ) {
-            rebuildUrlCache(autoDetect = true)
+            rebuildUrlCache(snap, scrollPos, autoDetect = true)
         }
 
-        val cached = if (row in cachedUrlGrid.indices && col in cachedUrlGrid[row].indices) {
+        val cached = if (cachedHasAnyUrls && row in cachedUrlGrid.indices && col in cachedUrlGrid[row].indices) {
             cachedUrlGrid[row][col]
         } else {
             null
@@ -195,26 +211,59 @@ internal class TerminalScreenState(
      * Shares the exact [cachedUrlGrid] computed for [getHyperlinkUrlAt], so visual
      * underlines stay aligned with tap-to-open link boundaries (Haven #791).
      */
-    fun getDetectedUrlRow(row: Int, autoDetectUrls: Boolean): Array<String?>? {
-        if (!autoDetectUrls || row !in 0 until snapshot.rows) return null
+    fun getDetectedUrlRow(row: Int, autoDetectUrls: Boolean): Array<String?>? = getDetectedUrlRow(snapshot, scrollbackPosition, row, autoDetectUrls)
 
-        if (snapshot.sequenceNumber != cachedSequenceNumber ||
-            scrollbackPosition != cachedScrollbackPosition ||
+    internal fun getDetectedUrlRow(
+        snap: TerminalSnapshot,
+        scrollPos: Int,
+        row: Int,
+        autoDetectUrls: Boolean,
+    ): Array<String?>? {
+        if (!autoDetectUrls || row !in 0 until snap.rows) return null
+
+        if (snap.sequenceNumber != cachedSequenceNumber ||
+            scrollPos != cachedScrollbackPosition ||
             autoDetectUrls != cachedAutoDetect
         ) {
-            rebuildUrlCache(autoDetect = true)
+            rebuildUrlCache(snap, scrollPos, autoDetect = true)
         }
 
-        return if (row in cachedUrlGrid.indices) cachedUrlGrid[row] else null
+        return when {
+            !cachedHasAnyUrls -> EMPTY_URL_ROW
+            row in cachedUrlGrid.indices -> cachedUrlGrid[row]
+            else -> EMPTY_URL_ROW
+        }
     }
 
-    private fun rebuildUrlCache(autoDetect: Boolean) {
-        cachedSequenceNumber = snapshot.sequenceNumber
-        cachedScrollbackPosition = scrollbackPosition
+    private fun rebuildUrlCache(
+        snap: TerminalSnapshot,
+        scrollPos: Int,
+        autoDetect: Boolean,
+    ) {
+        cachedSequenceNumber = snap.sequenceNumber
+        cachedScrollbackPosition = scrollPos
         cachedAutoDetect = autoDetect
 
-        val numRows = snapshot.rows
-        val cols = snapshot.cols
+        if (!autoDetect) {
+            cachedHasAnyUrls = false
+            return
+        }
+
+        val numRows = snap.rows
+        val cols = snap.cols
+        var hasAnyAnchor = false
+        for (row in 0 until numRows) {
+            if (getVisibleLineFrom(snap, scrollPos, row).autoDetectedUrls.isNotEmpty()) {
+                hasAnyAnchor = true
+                break
+            }
+        }
+        if (!hasAnyAnchor) {
+            cachedHasAnyUrls = false
+            return
+        }
+
+        cachedHasAnyUrls = true
         if (cachedUrlGrid.size != numRows || (numRows > 0 && cachedUrlGrid[0].size != cols)) {
             cachedUrlGrid = Array(numRows) { arrayOfNulls<String>(cols) }
         } else {
@@ -224,24 +273,20 @@ internal class TerminalScreenState(
         }
 
         val list = mutableListOf<DetectedUrl>()
-        if (!autoDetect) {
-            return
-        }
-
         val visited = Array(numRows) { BooleanArray(cols) }
 
         for (row in 0 until numRows) {
-            val line = getVisibleLine(row)
+            val line = getVisibleLineFrom(snap, scrollPos, row)
 
             for ((anchorCol, _, _) in line.autoDetectedUrls) {
                 if (anchorCol !in 0 until cols) continue
                 if (visited[row][anchorCol]) continue
 
-                val spans = buildWrappedUrlSpans(row, anchorCol)
+                val spans = buildWrappedUrlSpans(snap, scrollPos, row, anchorCol)
                 if (spans.isNotEmpty()) {
                     val joined = StringBuilder()
                     for ((spanRow, span) in spans.toSortedMap()) {
-                        joined.append(readUrlSpan(spanRow, span))
+                        joined.append(readUrlSpan(snap, scrollPos, spanRow, span))
                         for (c in span) {
                             if (spanRow in 0 until numRows && c in 0 until cols) {
                                 visited[spanRow][c] = true
@@ -282,31 +327,36 @@ internal class TerminalScreenState(
         }
     }
 
-    private fun buildWrappedUrlSpans(anchorRow: Int, anchorCol: Int): Map<Int, IntRange> {
+    private fun buildWrappedUrlSpans(
+        snap: TerminalSnapshot,
+        scrollPos: Int,
+        anchorRow: Int,
+        anchorCol: Int,
+    ): Map<Int, IntRange> {
         val spans = linkedMapOf<Int, IntRange>()
         var row = anchorRow
         var startCol = anchorCol
 
-        val anchorText = getVisibleLine(anchorRow).columnText
+        val anchorText = getVisibleLineFrom(snap, scrollPos, anchorRow).columnText
         var anchorEndCol = anchorCol
         while (anchorEndCol < anchorText.length && anchorText[anchorEndCol].isUrlSafe()) {
             anchorEndCol++
         }
         val anchorTrimmedEnd = anchorText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
         val anchorBoxWrapped = anchorCol in 0..4 &&
-            (snapshot.cols - anchorEndCol) in 0..4 &&
+            (snap.cols - anchorEndCol) in 0..4 &&
             anchorEndCol == anchorTrimmedEnd &&
-            anchorEndCol - anchorCol >= (snapshot.cols - 8).coerceAtLeast(12)
+            anchorEndCol - anchorCol >= (snap.cols - 8).coerceAtLeast(12)
 
         // The row cap applies only to AMBIGUOUS continuations. A row that is
         // URL-safe in every column (or margin-to-margin inside a narrow TUI box)
         // was run straight through by the wrap and cannot be prose (a single
         // space would disqualify it), so walking past it costs none of the
         // safety the cap buys.
-        while (row < snapshot.rows &&
-            ((row - anchorRow) < MAX_URL_CONTINUATION_ROWS || isSaturatedRow(row - 1))
+        while (row < snap.rows &&
+            ((row - anchorRow) < MAX_URL_CONTINUATION_ROWS || isSaturatedRow(snap, scrollPos, row - 1))
         ) {
-            val text = getVisibleLine(row).columnText
+            val text = getVisibleLineFrom(snap, scrollPos, row).columnText
             if (startCol !in text.indices || !text[startCol].isUrlSafe()) break
 
             var endCol = startCol
@@ -315,6 +365,8 @@ internal class TerminalScreenState(
             }
 
             val nextStart = continuationStart(
+                snap = snap,
+                scrollPos = scrollPos,
                 anchorRow = anchorRow,
                 previousRow = row,
                 previousStartCol = startCol,
@@ -341,15 +393,17 @@ internal class TerminalScreenState(
     }
 
     /** See [isSaturatedUrlRow] / [isMarginSaturatedUrlRow] — a row the wrap filled edge to edge (or margin to margin). */
-    private fun isSaturatedRow(row: Int): Boolean {
-        if (row !in 0 until snapshot.rows) return false
-        val text = getVisibleLine(row).columnText
-        if (text.length < snapshot.cols) return false
-        return isSaturatedUrlRow(snapshot.cols) { text[it] } ||
-            isMarginSaturatedUrlRow(snapshot.cols) { text[it] }
+    private fun isSaturatedRow(snap: TerminalSnapshot, scrollPos: Int, row: Int): Boolean {
+        if (row !in 0 until snap.rows) return false
+        val text = getVisibleLineFrom(snap, scrollPos, row).columnText
+        if (text.length < snap.cols) return false
+        return isSaturatedUrlRow(snap.cols) { text[it] } ||
+            isMarginSaturatedUrlRow(snap.cols) { text[it] }
     }
 
     private fun continuationStart(
+        snap: TerminalSnapshot,
+        scrollPos: Int,
         anchorRow: Int,
         previousRow: Int,
         previousStartCol: Int,
@@ -358,16 +412,16 @@ internal class TerminalScreenState(
         anchorEndCol: Int,
         anchorBoxWrapped: Boolean,
     ): Int? {
-        if (previousRow + 1 >= snapshot.rows) return null
+        if (previousRow + 1 >= snap.rows) return null
 
-        val previousLine = getVisibleLine(previousRow)
+        val previousLine = getVisibleLineFrom(snap, scrollPos, previousRow)
         val previousText = previousLine.columnText
 
         val previousTrimmedEnd = previousText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
         if (previousTrimmedEnd <= 0 || previousEndCol < previousTrimmedEnd) return null
 
         val nextRow = previousRow + 1
-        val nextText = getVisibleLine(nextRow).columnText
+        val nextText = getVisibleLineFrom(snap, scrollPos, nextRow).columnText
         val start = firstUrlSafeAfterPrefix(nextText) ?: return null
 
         var end = start
@@ -386,12 +440,12 @@ internal class TerminalScreenState(
         val nextTrimmedEnd = nextText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
         val alignedBoxWrap = anchorBoxWrapped &&
             previousStartCol == anchorCol &&
-            (snapshot.cols - previousEndCol) in 0..4 &&
+            (snap.cols - previousEndCol) in 0..4 &&
             start == anchorCol &&
             end == nextTrimmedEnd &&
-            ((snapshot.cols - end) in 0..4 || run.any { !it.isLetter() })
+            ((snap.cols - end) in 0..4 || run.any { !it.isLetter() })
 
-        val rowFilled = previousEndCol >= snapshot.cols || previousLine.softWrapped || alignedBoxWrap
+        val rowFilled = previousEndCol >= snap.cols || previousLine.softWrapped || alignedBoxWrap
 
         val prevEndsWithDelimiter = previousEndCol > 0 &&
             previousText[previousEndCol - 1] in "/?&=#" &&
@@ -400,7 +454,7 @@ internal class TerminalScreenState(
         val previousRun = previousText.substring(0, previousEndCol)
         val previousWouldTrim = previousRun.trimDetectedUrl().length < previousRun.length
         val midBoxDotWrap = alignedBoxWrap &&
-            (anchorCol > 0 || anchorEndCol < snapshot.cols || previousRow > anchorRow)
+            (anchorCol > 0 || anchorEndCol < snap.cols || previousRow > anchorRow)
         val rowFilledContinuation = rowFilled &&
             (!previousWouldTrim || midBoxDotWrap || prevEndsWithDelimiter || nextStartsWithQueryOrFragment)
         val continues = rowFilledContinuation || prevEndsWithDelimiter || nextStartsWithQueryOrFragment
@@ -418,8 +472,8 @@ internal class TerminalScreenState(
         return null
     }
 
-    private fun readUrlSpan(row: Int, span: IntRange): String {
-        val text = getVisibleLine(row).columnText
+    private fun readUrlSpan(snap: TerminalSnapshot, scrollPos: Int, row: Int, span: IntRange): String {
+        val text = getVisibleLineFrom(snap, scrollPos, row).columnText
         val end = (span.last + 1).coerceAtMost(text.length)
         return if (span.first < end) text.substring(span.first, end) else ""
     }
