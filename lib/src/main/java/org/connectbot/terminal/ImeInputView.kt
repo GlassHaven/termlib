@@ -463,6 +463,22 @@ internal class ImeInputView(
         heldDelRepeatUntil = 0L
     }
 
+    /**
+     * True while [TerminalInputConnection.deleteSurroundingText] is
+     * synthesizing DEL keys for one IME backspace.
+     *
+     * This lives on the view, not on the connection instance: an IME may
+     * call deleteSurroundingText on a connection that is no longer the
+     * one [onCreateInputConnection] last handed out (FUTO Keyboard
+     * recreates connections several times a minute), and a guard that
+     * reads the *current* activeConnection's flag then misses the
+     * synthesis window and arms the held-DEL takeover — one tap turned
+     * into seconds of deletions (#986). The synthesized downs are also
+     * paired with ups now, so a mis-armed takeover is cancelled
+     * immediately either way.
+     */
+    internal var suppressEditableDeleteForDel = false
+
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
         // A key held while focus moves away has no up event coming here.
@@ -487,10 +503,12 @@ internal class ImeInputView(
                 // Never restartInput while DEL is down or up-from-hold:
                 // that tears down Gboard's repeat.
                 activeConnection?.onUserDelKey()
-                // deleteSurroundingText synthesizes DEL downs with no matching
-                // UP; do not start a hold-repeat from those or we keep deleting
-                // after the user lifts their finger.
-                if (activeConnection?.suppressEditableDeleteForDel != true) {
+                // deleteSurroundingText synthesizes DEL keys for one IME
+                // backspace; do not start a hold-repeat from those or we keep
+                // deleting after the user lifts their finger. The flag lives on
+                // the view so a stale-connection call still sees it (#986), and
+                // the synthesized pairs' UPs cancel any arming regardless.
+                if (!suppressEditableDeleteForDel) {
                     scheduleHeldDelRepeat()
                 }
             } else if (event.action == KeyEvent.ACTION_UP) {
@@ -1050,7 +1068,12 @@ internal class ImeInputView(
             // Handle backspace by sending DEL key events.
             // When IME sends delete, it often sends (0, 0) or (1, 0) for backspace.
             if (rightLength == 0 && leftLength == 0) {
-                return sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                // Pair the down with an up: a bare down with no matching up
+                // arms the held-DEL takeover, which then keeps deleting until
+                // its 5s bound (#986). KeyboardHandler acts on key-down only,
+                // so the up is inert downstream.
+                sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                return sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
             }
 
             // Cap the loop: real IMEs send single-digit values here. A misbehaving
@@ -1079,6 +1102,13 @@ internal class ImeInputView(
             try {
                 for (i in 0 until bounded) {
                     sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                    // Every synthesized down gets a matching up, so even if the
+                    // suppression window is missed (stale-connection call, #986)
+                    // the held-DEL takeover it armed is cancelled before its
+                    // first repeat instead of running to the 5s bound. The up
+                    // is inert downstream: KeyboardHandler acts on key-down
+                    // only, and consuming it would confuse long-press detection.
+                    sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
                 }
             } finally {
                 suppressEditableDeleteForDel = false
@@ -1094,10 +1124,6 @@ internal class ImeInputView(
         // from BaseInputConnection.commitText() dispatching key events AND
         // our sendTextInput() both sending the same characters.
         private var suppressKeyEvents = false
-
-        // deleteSurroundingText already updates the Editable via super; a
-        // nested sendKeyEvent(DEL) must not delete a second character.
-        internal var suppressEditableDeleteForDel = false
 
         // Chars committed eagerly via setComposingText (Secure mode) that
         // Samsung Keyboard will re-fire later as sendKeyEvent on its

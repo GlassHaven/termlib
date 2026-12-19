@@ -1890,6 +1890,7 @@ class ImeInputViewTest {
         val outputs = mutableListOf<ByteArray>()
         val view: ImeInputView
         val sibling: View
+        val connection: InputConnection
 
         init {
             val emulator = TerminalEmulatorFactory.create(
@@ -1909,7 +1910,7 @@ class ImeInputViewTest {
             activity.setContentView(root)
             // A zero-sized view cannot take focus once layout is valid.
             listOf(root, view, sibling).forEach { it.layout(0, 0, SIZE, SIZE) }
-            view.onCreateInputConnection(EditorInfo())
+            connection = view.onCreateInputConnection(EditorInfo())!!
         }
 
         private companion object {
@@ -1990,6 +1991,68 @@ class ImeInputViewTest {
         assertEquals(
             "takeover continued after the view lost focus",
             atFocusLoss,
+            delCount(c.outputs),
+        )
+    }
+
+    // === #986: IME backspace via deleteSurroundingText must not arm the takeover ===
+    //
+    // FUTO Keyboard turns one backspace tap into deleteSurroundingText(1, 0),
+    // which the view answers with synthesized DEL events. Those downs used to
+    // arrive with no matching up, and the suppression guard read the *current*
+    // activeConnection — an IME that rebuilds its connection (FUTO does it
+    // several times a minute) can land the call on a stale instance, the
+    // guard misses, and the held-DEL takeover runs to its 5s bound: 89 DEL
+    // bytes from a single tap.
+
+    /** The stale-connection call must still suppress the takeover (#986 core). */
+    @Test
+    fun testDeleteSurroundingTextOnStaleConnectionDoesNotArmTakeover() {
+        val c = attachedCapture()
+        val stale = c.connection
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            // The IME rebuilds its connection: activeConnection now points at
+            // the fresh one while the backspace lands on the stale instance.
+            c.view.onCreateInputConnection(EditorInfo())
+            stale.deleteSurroundingText(1, 0)
+        }
+        advanceMainLooper(ImeInputView.HELD_DEL_MAX_TAKEOVER_MS + 1_000)
+
+        assertEquals(
+            "stale-connection deleteSurroundingText armed the held-DEL takeover (#986)",
+            0,
+            delCount(c.outputs),
+        )
+    }
+
+    /** The (0,0) branch sent a bare down with no suppression at all; the paired up cancels it. */
+    @Test
+    fun testDeleteSurroundingTextZeroZeroDoesNotRunaway() {
+        val c = attachedCapture()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            c.connection.deleteSurroundingText(0, 0)
+        }
+        advanceMainLooper(ImeInputView.HELD_DEL_MAX_TAKEOVER_MS + 1_000)
+
+        assertEquals(
+            "deleteSurroundingText(0, 0) ran the takeover to its bound (#986)",
+            0,
+            delCount(c.outputs),
+        )
+    }
+
+    /** Regression: the ordinary active-connection path stays takeover-free. */
+    @Test
+    fun testDeleteSurroundingTextOnActiveConnectionDoesNotArmTakeover() {
+        val c = attachedCapture()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            c.connection.deleteSurroundingText(1, 0)
+        }
+        advanceMainLooper(ImeInputView.HELD_DEL_MAX_TAKEOVER_MS + 1_000)
+
+        assertEquals(
+            "active-connection deleteSurroundingText armed the held-DEL takeover",
+            0,
             delCount(c.outputs),
         )
     }
