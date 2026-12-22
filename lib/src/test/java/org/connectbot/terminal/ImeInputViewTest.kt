@@ -96,7 +96,10 @@ class ImeInputViewTest {
         for (composeMode in listOf(false, true)) {
             val view = makeView()
             var pasteCount = 0
-            view.onPasteRequest = { pasteCount++; "paste" }
+            view.onPasteRequest = {
+                pasteCount++
+                "paste"
+            }
             val ic = view.ic(composeMode)
 
             assertTrue(ic.performContextMenuAction(android.R.id.paste))
@@ -117,9 +120,15 @@ class ImeInputViewTest {
 
         var firstCount = 0
         var secondCount = 0
-        view.onPasteRequest = { firstCount++; "first" }
+        view.onPasteRequest = {
+            firstCount++
+            "first"
+        }
         assertTrue(ic.performContextMenuAction(android.R.id.paste))
-        view.onPasteRequest = { secondCount++; "second" }
+        view.onPasteRequest = {
+            secondCount++
+            "second"
+        }
         assertTrue(ic.performContextMenuAction(android.R.id.paste))
         assertEquals(1, firstCount)
         assertEquals(1, secondCount)
