@@ -664,7 +664,7 @@ internal class ImeInputView(
     override fun onCheckIsTextEditor(): Boolean = !rawKeyboardMode
 
     /** Delegate IME paste actions to the same clipboard handler as the terminal context menu. */
-    var onPasteRequest: (() -> Unit)? = null
+    var onPasteRequest: (() -> String?)? = null
 
     private var activeConnection: TerminalInputConnection? = null
 
@@ -698,7 +698,24 @@ internal class ImeInputView(
         override fun performContextMenuAction(id: Int): Boolean {
             if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
                 val paste = onPasteRequest ?: return false
-                paste()
+                val pastedText = paste()
+                if (fullEditor && !pastedText.isNullOrEmpty()) {
+                    // Keep the Editable mirror in sync with the paste we just dispatched.
+                    // IMEs such as CyIME verify a context-menu paste by re-reading the
+                    // editor after a short delay; an unchanged mirror makes them assume
+                    // the paste failed and fall back to commitText, pasting it twice.
+                    suppressKeyEvents = true
+                    try {
+                        super.finishComposingText()
+                        super.commitText(pastedText, 1)
+                    } finally {
+                        suppressKeyEvents = false
+                    }
+                    composingText = ""
+                    _composingText.value = ""
+                    pendingReplacementLength = 0
+                    notifyImeSelection()
+                }
                 return true
             }
             return super.performContextMenuAction(id)

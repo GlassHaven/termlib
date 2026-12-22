@@ -651,7 +651,7 @@ fun Terminal(
      */
     customImeFlags: ImeFlagBundle? = null,
     onPasteShortcut: (() -> Unit)? = null,
-    onPasteRequest: (() -> Unit)? = null,
+    onPasteRequest: (() -> String?)? = null,
     rightAltMode: RightAltMode = RightAltMode.CharacterModifier,
     delKeyMode: DelKeyMode = DelKeyMode.Delete,
     /**
@@ -819,7 +819,7 @@ internal fun TerminalWithAccessibility(
     customImeFlags: ImeFlagBundle? = null,
     onPasteShortcut: (() -> Unit)? = null,
     onScrollControllerAvailable: ((ScrollController) -> Unit)? = null,
-    onPasteRequest: (() -> Unit)? = null,
+    onPasteRequest: (() -> String?)? = null,
     rightAltMode: RightAltMode = RightAltMode.CharacterModifier,
     selectionBackgroundColor: Color = Color(0xFFB3D7FF),
     selectionForegroundColor: Color = Color.Black,
