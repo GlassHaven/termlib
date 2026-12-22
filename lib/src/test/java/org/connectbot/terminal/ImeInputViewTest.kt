@@ -28,6 +28,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -95,7 +96,10 @@ class ImeInputViewTest {
         for (composeMode in listOf(false, true)) {
             val view = makeView()
             var pasteCount = 0
-            view.onPasteRequest = { pasteCount++ }
+            view.onPasteRequest = {
+                pasteCount++
+                "paste"
+            }
             val ic = view.ic(composeMode)
 
             assertTrue(ic.performContextMenuAction(android.R.id.paste))
@@ -116,9 +120,15 @@ class ImeInputViewTest {
 
         var firstCount = 0
         var secondCount = 0
-        view.onPasteRequest = { firstCount++ }
+        view.onPasteRequest = {
+            firstCount++
+            "first"
+        }
         assertTrue(ic.performContextMenuAction(android.R.id.paste))
-        view.onPasteRequest = { secondCount++ }
+        view.onPasteRequest = {
+            secondCount++
+            "second"
+        }
         assertTrue(ic.performContextMenuAction(android.R.id.paste))
         assertEquals(1, firstCount)
         assertEquals(1, secondCount)
@@ -126,6 +136,20 @@ class ImeInputViewTest {
         view.onPasteRequest = null
         assertFalse(ic.performContextMenuAction(android.R.id.paste))
         assertEquals(1, secondCount)
+    }
+
+    @Test
+    fun testImePasteUpdatesEditableMirrorForVerification() {
+        val view = makeView()
+        view.onPasteRequest = { "echo hello" }
+        view.isComposeModeActive = true
+        val ic = view.onCreateInputConnection(EditorInfo()) as BaseInputConnection
+
+        val before = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)?.text?.toString()
+        assertTrue(ic.performContextMenuAction(android.R.id.paste))
+        val after = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)?.text?.toString()
+        assertNotEquals(before, after)
+        assertEquals("echo hello", after)
     }
 
     // === #298: the IME must be able to READ the document ===
