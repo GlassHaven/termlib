@@ -262,4 +262,83 @@ class OscSequenceTest {
         val text = line.cells.take(17).map { it.char }.joinToString("")
         assertEquals("ConnectBot Projec", text) // First 17 chars of "ConnectBot Project"
     }
+
+    @Test
+    fun testOsc8FullWidthRowIncludesRightmostPhantomColumn() = runBlocking {
+        val cols = 40
+        val emulator = TerminalEmulatorFactory.create(
+            initialRows = 6,
+            initialCols = cols,
+            autoDetectUrls = true,
+        )
+        val impl = emulator as TerminalEmulatorImpl
+        val targetUrl = "https://example.com/osc8/full-row-target"
+        val display = "X".repeat(cols)
+        // Mirrors tmux / TUI per-row OSC 8 emission filling all `cols` cells before closing OSC 8.
+        val seq = "\u001B]8;id=r0;$targetUrl\u001B\\$display\u001B]8;;\u001B\\".toByteArray()
+        emulator.writeInput(seq)
+
+        val snapshot = getSnapshot(impl)
+        val line = snapshot.lines[0]
+        assertEquals("first col should carry OSC 8 URL", targetUrl, line.getHyperlinkUrlAt(0))
+        assertEquals(
+            "rightmost col (cols - 1) must also carry OSC 8 URL despite libvterm at_phantom",
+            targetUrl,
+            line.getHyperlinkUrlAt(cols - 1),
+        )
+    }
+
+    @Test
+    fun testOsc8SingleHyperlinkSoftWrappingAcrossMultipleRows() = runBlocking {
+        val cols = 30
+        val emulator = TerminalEmulatorFactory.create(
+            initialRows = 6,
+            initialCols = cols,
+            autoDetectUrls = true,
+        )
+        val impl = emulator as TerminalEmulatorImpl
+        val targetUrl = "https://example.com/osc8/multi-row-soft-wrap"
+        // Starts at col 5 of row 0, spans 70 chars -> row 0 (5..29 = 25), row 1 (0..29 = 30), row 2 (0..14 = 15).
+        val display = "L".repeat(70)
+        val seq = "Lead \u001B]8;;$targetUrl\u001B\\$display\u001B]8;;\u001B\\ tail".toByteArray()
+        emulator.writeInput(seq)
+
+        val snapshot = getSnapshot(impl)
+        assertEquals(null, snapshot.lines[0].getHyperlinkUrlAt(4))
+        for (c in 5 until cols) {
+            assertEquals("row 0 col $c", targetUrl, snapshot.lines[0].getHyperlinkUrlAt(c))
+        }
+        for (c in 0 until cols) {
+            assertEquals("row 1 col $c", targetUrl, snapshot.lines[1].getHyperlinkUrlAt(c))
+        }
+        for (c in 0 until 15) {
+            assertEquals("row 2 col $c", targetUrl, snapshot.lines[2].getHyperlinkUrlAt(c))
+        }
+        assertEquals(null, snapshot.lines[2].getHyperlinkUrlAt(15))
+    }
+
+    @Test
+    fun testOsc8MultiRowHyperlinkSurvivesBottomScrollIntoScrollback() = runBlocking {
+        val cols = 20
+        val emulator = TerminalEmulatorFactory.create(
+            initialRows = 3,
+            initialCols = cols,
+            maxScrollbackLines = 20,
+            autoDetectUrls = true,
+        )
+        val impl = emulator as TerminalEmulatorImpl
+        val targetUrl = "https://example.com/osc8/scrolled-wrap"
+        // Advance to bottom row (row 2), then emit a 45-char OSC 8 link (spans 3 rows, pushing 2 into scrollback).
+        emulator.writeInput("row0\r\nrow1\r\n".toByteArray())
+        val seq = "\u001B]8;;$targetUrl\u001B\\${"S".repeat(45)}\u001B]8;;\u001B\\".toByteArray()
+        emulator.writeInput(seq)
+
+        val snapshot = getSnapshot(impl)
+        // 2 rows were pushed earlier or during wrap: total lines with link = last scrollback row(s) + live rows.
+        val allLines = snapshot.scrollback + snapshot.lines
+        val linkedCells = allLines.sumOf { line ->
+            (0 until cols).count { col -> line.getHyperlinkUrlAt(col) == targetUrl }
+        }
+        assertEquals("all 45 display cells across scrollback + screen should keep OSC 8 link", 45, linkedCells)
+    }
 }

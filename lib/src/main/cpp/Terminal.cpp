@@ -967,6 +967,14 @@ int Terminal::termOscFallback(int command, VTermStringFragment frag, void* user)
         if (command == 8) {
             VTermState* state = vterm_obtain_state(term->mVt);
             vterm_state_get_cursorpos(state, &term->mOscCursorPos);
+            if (vterm_state_is_at_phantom(state)) {
+                int rows = 0;
+                int cols = 0;
+                vterm_get_size(term->mVt, &rows, &cols);
+                if (cols > 0) {
+                    term->mOscCursorPos.col = cols;
+                }
+            }
         }
     }
 

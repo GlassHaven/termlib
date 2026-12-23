@@ -124,6 +124,23 @@ sealed interface TerminalEmulator : AutoCloseable {
     suspend fun probeUnwrappedUrlViaTemporaryResize(initialUrl: String): String = initialUrl
 
     /**
+     * Positional overload of [probeUnwrappedUrlViaTemporaryResize] disambiguating
+     * among multiple prefix-sharing URLs on the alternate screen via ([tapRow], [tapCol]).
+     */
+    suspend fun probeUnwrappedUrlViaTemporaryResize(
+        initialUrl: String,
+        tapRow: Int,
+        tapCol: Int,
+    ): String = probeUnwrappedUrlViaTemporaryResize(initialUrl)
+
+    /**
+     * True when [candidateUrl] matches an alternate-screen URL block that shows
+     * on-screen signs of TUI scrollbox or viewport clipping (as opposed to ending
+     * mid-line with trailing whitespace, #1006).
+     */
+    fun isAltScreenUrlPotentiallyClipped(candidateUrl: String): Boolean = false
+
+    /**
      * Whether a rows-only grow backfills the top rows by popping scrollback
      * (history returns into view, live content shifts down).
      *
@@ -1148,26 +1165,79 @@ internal class TerminalEmulatorImpl(
         }
     }
 
+    override fun isAltScreenUrlPotentiallyClipped(candidateUrl: String): Boolean {
+        if (!isAltScreenActive() || candidateUrl.isBlank()) return false
+        val snap = _snapshot.value
+        if (snap.rows <= 0 || snap.cols <= 0 || snap.cols >= URL_PROBE_COLS) return false
+        val normalized = normalizeUrlScheme(candidateUrl)
+        val blocks = UrlGridResolver.resolve(snap.rows, snap.cols) { snap.lines[it] }
+        val matching = blocks.filter { normalizeUrlScheme(it.url) == normalized }
+        if (matching.isEmpty()) return false
+        return matching.any { block ->
+            block.isPotentiallyClipped(snap.rows, snap.cols) { snap.lines[it] }
+        }
+    }
+
+    override suspend fun probeUnwrappedUrlViaTemporaryResize(initialUrl: String): String = probeUnwrappedUrlViaTemporaryResize(initialUrl, tapRow = -1, tapCol = -1)
+
     /**
      * Briefly widens an alternate-screen TUI/multiplexer session (`tmux`, `agy`,
      * `claude`, `opencode`, etc.) to [URL_PROBE_COLS] x `max(origRows, URL_PROBE_MIN_ROWS)`
-     * so any wrapped or TUI-viewport-clipped URL (e.g. `(1-20 of 30 lines)` when
-     * the soft keyboard shrinks height) redraws intact on a single line, extracts
-     * the full URL, and immediately restores the original viewport dimensions.
+     * so a TUI-viewport-clipped URL (e.g. `(1-20 of 30 lines)` when the soft keyboard
+     * shrinks height) redraws intact on a single line, extracts the full URL, and
+     * immediately restores the original viewport dimensions.
      */
-    override suspend fun probeUnwrappedUrlViaTemporaryResize(initialUrl: String): String {
-        if (!isAltScreenActive()) return initialUrl
+    override suspend fun probeUnwrappedUrlViaTemporaryResize(
+        initialUrl: String,
+        tapRow: Int,
+        tapCol: Int,
+    ): String {
+        if (!isAltScreenActive() || initialUrl.isBlank()) return initialUrl
         val origDims = dimensions
         val origRows = origDims.rows
         val origCols = origDims.columns
         val probeCols = URL_PROBE_COLS
         val probeRows = maxOf(origRows, URL_PROBE_MIN_ROWS)
         if (origCols >= probeCols || origRows <= 0 || origCols <= 0) return initialUrl
+
+        val normalizedInitial = normalizeUrlScheme(initialUrl)
+        val preSnap = _snapshot.value
+        val preBlocks = if (preSnap.rows > 0 && preSnap.cols > 0) {
+            UrlGridResolver.resolve(preSnap.rows, preSnap.cols) { preSnap.lines[it] }
+        } else {
+            emptyList()
+        }
+        val prePrefixBlocks = preBlocks.filter {
+            normalizeUrlScheme(it.url).startsWith(normalizedInitial)
+        }
+        val tappedBlock = if (tapRow >= 0 && tapCol >= 0) {
+            preBlocks.firstOrNull { it.contains(tapRow, tapCol) }
+        } else {
+            null
+        }
+        val targetOrdinal = if (tappedBlock != null) {
+            prePrefixBlocks.indexOf(tappedBlock)
+        } else {
+            -1
+        }
+
+        // Skip resizing the remote PTY when the matched block(s) already terminated
+        // cleanly on screen (e.g. mid-row followed by trailing blank space, #1006).
+        val candidateBlocksToCheck = if (tappedBlock != null) {
+            listOf(tappedBlock)
+        } else {
+            preBlocks.filter { normalizeUrlScheme(it.url) == normalizedInitial }
+        }
+        if (candidateBlocksToCheck.isNotEmpty() &&
+            candidateBlocksToCheck.none { block ->
+                block.isPotentiallyClipped(preSnap.rows, preSnap.cols) { preSnap.lines[it] }
+            }
+        ) {
+            return initialUrl
+        }
+
         if (!urlProbeBusy.compareAndSet(false, true)) return initialUrl
 
-        val normalizedInitial = if (initialUrl.contains("://")) initialUrl else "https://$initialUrl"
-        val anchorPrefix = normalizedInitial.take(minOf(normalizedInitial.length, maxOf(20, origCols - 10)))
-        val rawFragment = initialUrl.removePrefix("https://").removePrefix("http://")
         var resolvedUrl: String? = null
 
         urlProbeInFlight = true
@@ -1183,7 +1253,13 @@ internal class TerminalEmulatorImpl(
                     }
                     val snap = _snapshot.value
                     if (snap.cols == probeCols && snap.sequenceNumber > seqAfterWiden) {
-                        val match = findMatchingUrlInSnapshot(snap, anchorPrefix, rawFragment)
+                        val match = findMatchingUrlInSnapshot(
+                            snap = snap,
+                            normalizedInitial = normalizedInitial,
+                            rawInitial = initialUrl,
+                            preMatchCount = prePrefixBlocks.size,
+                            targetOrdinal = targetOrdinal,
+                        )
                         if (match != null) {
                             resolvedUrl = match
                             break
@@ -1199,8 +1275,14 @@ internal class TerminalEmulatorImpl(
                 }
                 val latest = _snapshot.value
                 if (latest.cols == probeCols) {
-                    val match = findMatchingUrlInSnapshot(latest, anchorPrefix, rawFragment)
-                    if (match != null && match.length >= (resolvedUrl?.length ?: 0)) {
+                    val match = findMatchingUrlInSnapshot(
+                        snap = latest,
+                        normalizedInitial = normalizedInitial,
+                        rawInitial = initialUrl,
+                        preMatchCount = prePrefixBlocks.size,
+                        targetOrdinal = targetOrdinal,
+                    )
+                    if (match != null) {
                         resolvedUrl = match
                     }
                 }
@@ -1242,33 +1324,59 @@ internal class TerminalEmulatorImpl(
             }
         }
 
-        val best = resolvedUrl
-        return if (best != null && best.length >= normalizedInitial.length) best else initialUrl
+        val best = resolvedUrl ?: return initialUrl
+        return when {
+            best == normalizedInitial -> initialUrl
+            best.length > normalizedInitial.length -> best
+            else -> initialUrl
+        }
     }
 
-    private fun findMatchingUrlInSnapshot(
+    private fun normalizeUrlScheme(url: String): String = if (url.contains("://")) url else "https://$url"
+
+    internal fun findMatchingUrlInSnapshot(
         snap: TerminalSnapshot,
-        anchorPrefix: String,
-        rawFragment: String,
+        normalizedInitial: String,
+        rawInitial: String,
+        preMatchCount: Int,
+        targetOrdinal: Int,
     ): String? {
-        var best: String? = null
-        for (line in snap.lines) {
-            val text = line.columnText
-            if (!text.contains("://") && !text.contains("www.", ignoreCase = true)) continue
-            for (match in TerminalLine.URL_REGEX.findAll(text)) {
-                val raw = match.value.trimDetectedUrl()
-                if (raw.isEmpty()) continue
-                val candidate = if (raw.contains("://")) raw else "https://$raw"
-                val matchesAnchor = candidate.startsWith(anchorPrefix)
-                val matchesFragment = rawFragment.length >= 12 && candidate.contains(rawFragment)
-                if (matchesAnchor || matchesFragment) {
-                    if (best == null || candidate.length > best.length) {
-                        best = candidate
-                    }
-                }
+        if (snap.rows <= 0 || snap.cols <= 0) return null
+        val wideBlocks = UrlGridResolver.resolve(snap.rows, snap.cols) { snap.lines[it] }
+        if (wideBlocks.isEmpty()) return null
+
+        val wideCandidates = wideBlocks.map { normalizeUrlScheme(it.url) }
+        val prefixMatches = wideCandidates.filter { it.startsWith(normalizedInitial) }.ifEmpty {
+            if (!rawInitial.contains("://") && rawInitial.length >= 12) {
+                wideCandidates.filter { it.contains(rawInitial) }
+            } else {
+                emptyList()
             }
         }
-        return best
+        if (prefixMatches.isEmpty()) return null
+
+        // 1. When we know which ordinal among prefix-sharing URLs was tapped on the
+        //    pre-probe screen and the widened screen preserves that count, pick the
+        //    exact corresponding ordinal (never choosing by length alone, #1006).
+        if (targetOrdinal >= 0 && prefixMatches.size == preMatchCount && targetOrdinal in prefixMatches.indices) {
+            return prefixMatches[targetOrdinal]
+        }
+
+        // 2. If the full pre-probe URL itself exists verbatim as a standalone URL on
+        //    the widened screen, keep it rather than substituting a longer extension URL.
+        if (prefixMatches.contains(normalizedInitial)) {
+            return normalizedInitial
+        }
+
+        // 3. `normalizedInitial` was genuinely clipped: accept only an unambiguous
+        //    single completion; if several distinct URLs extend the clipped prefix,
+        //    fall back to `normalizedInitial` rather than guessing.
+        val distinctExtensions = prefixMatches.distinct()
+        return if (distinctExtensions.size == 1) {
+            distinctExtensions.single()
+        } else {
+            normalizedInitial
+        }
     }
 
     /**
@@ -1681,12 +1789,31 @@ internal class TerminalEmulatorImpl(
     ) {
         synchronized(damageLock) {
             noteRapidScrollRowsLocked(1)
+            val shiftEnd = if (scrollEndRow > 0) {
+                scrollEndRow.coerceAtMost(currentLines.size)
+            } else {
+                currentLines.size
+            }
+            val scrolledOutHyperlink = oscParser.onScrollRegionUp(shiftEnd, cols)?.let { action ->
+                SemanticSegment(
+                    startCol = action.startCol,
+                    endCol = action.endCol,
+                    semanticType = action.type,
+                    metadata = action.metadata,
+                    promptId = action.promptId,
+                )
+            }
             // Preserve semantic segments from line 0 (the line being scrolled out)
             // before shifting remaining segments within the scroll region.
-            val line0Segments = if (currentLines.isNotEmpty()) {
+            val baseLine0Segments = if (currentLines.isNotEmpty()) {
                 currentLines[0].semanticSegments
             } else {
                 emptyList()
+            }
+            val line0Segments = if (scrolledOutHyperlink != null) {
+                (baseLine0Segments + scrolledOutHyperlink).sortedBy { it.startCol }
+            } else {
+                baseLine0Segments
             }
 
             if (maxScrollbackLines > 0) {
@@ -1707,17 +1834,25 @@ internal class TerminalEmulatorImpl(
                 scrollbackEvictedCount++
             }
 
+            if (pendingSemanticSegments.isNotEmpty() && shiftEnd > 0) {
+                val shiftedPending = ArrayList<PendingSemanticSegment>(pendingSemanticSegments.size)
+                for (seg in pendingSemanticSegments) {
+                    when {
+                        seg.row == 0 -> Unit
+                        seg.row in 1 until shiftEnd -> shiftedPending.add(seg.copy(row = seg.row - 1))
+                        else -> shiftedPending.add(seg)
+                    }
+                }
+                pendingSemanticSegments.clear()
+                pendingSemanticSegments.addAll(shiftedPending)
+            }
+
             // Under VTERM_DAMAGE_SCROLL, sb_pushline runs before moverect_user, so
             // use scrollEndRow passed directly from libvterm's moverect_internal /
             // resize_buffer. Only shift semanticSegments — never copy row+1's cells
             // onto row, which shifted undamaged lines below a DECSTBM region and
             // duplicated bottom cells before damage flushed.
             if (currentLines.size > 1 && currentLines.any { it.semanticSegments.isNotEmpty() }) {
-                val shiftEnd = if (scrollEndRow > 0) {
-                    scrollEndRow.coerceAtMost(currentLines.size)
-                } else {
-                    currentLines.size
-                }
                 val newLines = currentLines.toMutableList()
                 for (row in 0 until shiftEnd - 1) {
                     shiftStoredSegmentTexts(fromRow = row + 1, toRow = row)
@@ -2639,13 +2774,47 @@ internal class TerminalEmulatorImpl(
     }
 
     private fun extractUrls(lines: List<TerminalLine>): List<TerminalUrl> {
+        if (lines.isEmpty()) return emptyList()
+        val maxCols = lines.maxOfOrNull { it.cells.size } ?: 0
+        val resolvedBlocks = UrlGridResolver.resolve(lines.size, maxCols) { lines[it] }
+        val blocksByAnchorRow = resolvedBlocks.groupBy { it.anchorRow }
+
         val seenUrls = linkedSetOf<String>()
         val urls = mutableListOf<TerminalUrl>()
 
         lines.forEachIndexed { row, line ->
-            for (url in extractUrls(lines, row, line)) {
-                if (seenUrls.add(url.url)) {
-                    urls.add(url)
+            val osc8Urls = line.getSegmentsOfType(SemanticType.HYPERLINK)
+                .mapNotNull { segment ->
+                    val url = segment.metadata
+                    if (url.isNullOrEmpty() || segment.startCol < 0 || segment.endCol <= segment.startCol) {
+                        null
+                    } else {
+                        segment.startCol to TerminalUrl(
+                            url = url,
+                            source = TerminalUrlSource.Osc8,
+                        )
+                    }
+                }
+
+            val autoDetectedUrls = blocksByAnchorRow[row].orEmpty()
+                .mapNotNull { block ->
+                    if (spansOverlapOsc8(lines, block.rowSpans)) {
+                        null
+                    } else {
+                        block.anchorCol to TerminalUrl(
+                            url = block.url,
+                            source = TerminalUrlSource.AutoDetected,
+                        )
+                    }
+                }
+
+            val rowOrdered = (osc8Urls + autoDetectedUrls).sortedWith(
+                compareBy<Pair<Int, TerminalUrl>> { it.first }
+                    .thenBy { it.second.source.priority },
+            )
+            for ((_, terminalUrl) in rowOrdered) {
+                if (seenUrls.add(terminalUrl.url)) {
+                    urls.add(terminalUrl)
                 }
             }
         }
@@ -2653,180 +2822,11 @@ internal class TerminalEmulatorImpl(
         return urls
     }
 
-    private fun extractUrls(lines: List<TerminalLine>, row: Int, line: TerminalLine): List<TerminalUrl> {
-        val osc8Segments = line.getSegmentsOfType(SemanticType.HYPERLINK)
-        val osc8Urls = osc8Segments
-            .mapNotNull { segment ->
-                val url = segment.metadata
-                if (url.isNullOrEmpty() || segment.startCol < 0 || segment.endCol <= segment.startCol) {
-                    null
-                } else {
-                    segment.startCol to TerminalUrl(
-                        url = url,
-                        source = TerminalUrlSource.Osc8,
-                    )
-                }
-            }
-
-        val autoDetectedUrls = line.autoDetectedUrls
-            .mapNotNull { (startCol, endCol, url) ->
-                val spans = buildWrappedUrlSpans(lines, row, startCol)
-                val detectedUrl = readWrappedUrl(lines, spans) ?: url
-                val firstSpan = spans[row] ?: (startCol until endCol)
-                if (spansOverlapOsc8(lines, spans.ifEmpty { mapOf(row to firstSpan) })) {
-                    null
-                } else {
-                    startCol to TerminalUrl(
-                        url = detectedUrl,
-                        source = TerminalUrlSource.AutoDetected,
-                    )
-                }
-            }
-
-        return (osc8Urls + autoDetectedUrls).sortedWith(
-            compareBy<Pair<Int, TerminalUrl>> { it.first }
-                .thenBy { it.second.source.priority },
-        ).map { it.second }
-    }
-
     private val TerminalUrlSource.priority: Int
         get() = when (this) {
             TerminalUrlSource.Osc8 -> 0
             TerminalUrlSource.AutoDetected -> 1
         }
-
-    private fun buildWrappedUrlSpans(lines: List<TerminalLine>, anchorRow: Int, anchorCol: Int): Map<Int, IntRange> {
-        val spans = linkedMapOf<Int, IntRange>()
-        var row = anchorRow
-        var startCol = anchorCol
-
-        val anchorCells = lines.getOrNull(anchorRow)?.cells?.size ?: 0
-        val anchorText = lines.getOrNull(anchorRow)?.columnText.orEmpty()
-        var anchorEndCol = anchorCol
-        while (anchorEndCol < anchorText.length && anchorText[anchorEndCol].isUrlSafe()) {
-            anchorEndCol++
-        }
-        val anchorTrimmedEnd = anchorText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
-        val anchorBoxWrapped = anchorCol in 0..4 &&
-            (anchorCells - anchorEndCol) in 0..4 &&
-            anchorEndCol == anchorTrimmedEnd &&
-            anchorEndCol - anchorCol >= (anchorCells - 8).coerceAtLeast(12)
-
-        while (row < lines.size &&
-            (
-                (row - anchorRow) < MAX_URL_SCAN_CONTINUATION_ROWS ||
-                    isLineSaturatedForUrlScan(lines[row - 1])
-                )
-        ) {
-            val text = lines[row].columnText
-            if (startCol !in text.indices || !text[startCol].isUrlSafe()) break
-
-            var endCol = startCol
-            while (endCol < text.length && text[endCol].isUrlSafe()) {
-                endCol++
-            }
-
-            val nextStart = continuationStart(
-                lines = lines,
-                previousRow = row,
-                previousStartCol = startCol,
-                previousEndCol = endCol,
-                anchorCol = anchorCol,
-                anchorEndCol = anchorEndCol,
-                anchorBoxWrapped = anchorBoxWrapped,
-            )
-            if (nextStart != null) {
-                spans[row] = startCol until endCol
-                row++
-                startCol = nextStart
-            } else {
-                val trimmed = text.substring(startCol, endCol).trimDetectedUrl()
-                if (trimmed.isNotEmpty()) {
-                    spans[row] = startCol until (startCol + trimmed.length)
-                }
-                break
-            }
-        }
-
-        return spans
-    }
-
-    private fun isLineSaturatedForUrlScan(line: TerminalLine): Boolean {
-        val cols = line.cells.size
-        val text = line.columnText
-        if (cols <= 0 || text.length < cols) return false
-        return isSaturatedUrlRow(cols) { text[it] } || isMarginSaturatedUrlRow(cols) { text[it] }
-    }
-
-    private fun continuationStart(
-        lines: List<TerminalLine>,
-        previousRow: Int,
-        previousStartCol: Int,
-        previousEndCol: Int,
-        anchorCol: Int,
-        anchorEndCol: Int,
-        anchorBoxWrapped: Boolean,
-    ): Int? {
-        if (previousRow + 1 >= lines.size) return null
-
-        val previousLine = lines[previousRow]
-        val previousText = previousLine.columnText
-        val previousTrimmedEnd = previousText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
-        if (previousTrimmedEnd <= 0 || previousEndCol < previousTrimmedEnd) return null
-
-        val nextText = lines[previousRow + 1].columnText
-        val start = firstUrlSafeAfterPrefix(nextText) ?: return null
-
-        var end = start
-        while (end < nextText.length && nextText[end].isUrlSafe()) {
-            end++
-        }
-        val run = nextText.substring(start, end)
-        if (run.trimDetectedUrl().isEmpty()) return null
-        if (run.contains("://")) return null
-
-        val nextTrimmedEnd = nextText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
-        val alignedBoxWrap = anchorBoxWrapped &&
-            previousStartCol == anchorCol &&
-            previousEndCol == anchorEndCol &&
-            start == anchorCol &&
-            end == nextTrimmedEnd &&
-            (end == anchorEndCol || run.any { !it.isLetter() })
-
-        val rowFilled = previousEndCol >= previousLine.cells.size || previousLine.softWrapped || alignedBoxWrap
-
-        val prevEndsWithDelimiter = previousEndCol > 0 && previousText[previousEndCol - 1] in "/?&=#"
-        val nextStartsWithQueryOrFragment = run.isNotEmpty() && run[0] in "?&#"
-        val previousRun = previousText.substring(0, previousEndCol)
-        val previousWouldTrim = previousRun.trimDetectedUrl().length < previousRun.length
-        val rowFilledContinuation = rowFilled &&
-            (!previousWouldTrim || prevEndsWithDelimiter || nextStartsWithQueryOrFragment)
-        val continues = rowFilledContinuation || prevEndsWithDelimiter || nextStartsWithQueryOrFragment
-
-        return if (continues) start else null
-    }
-
-    private fun firstUrlSafeAfterPrefix(text: String): Int? {
-        for (index in text.indices) {
-            val ch = text[index]
-            if (ch == '\u0000' || ch.isWhitespace()) continue
-            if (ch.isUrlPrefixDecoration()) continue
-            return if (ch.isUrlSafe()) index else null
-        }
-        return null
-    }
-
-    private fun readWrappedUrl(lines: List<TerminalLine>, spans: Map<Int, IntRange>): String? {
-        if (spans.isEmpty()) return null
-        val joined = buildString {
-            for ((spanRow, span) in spans.toSortedMap()) {
-                val text = lines[spanRow].columnText
-                val end = (span.last + 1).coerceAtMost(text.length)
-                if (span.first < end) append(text.substring(span.first, end))
-            }
-        }
-        return TerminalLine.URL_REGEX.findAll(joined).firstOrNull()?.value?.trimDetectedUrl()?.takeIf { it.isNotEmpty() }
-    }
 
     private fun spansOverlapOsc8(lines: List<TerminalLine>, spans: Map<Int, IntRange>): Boolean = spans.any { (row, span) ->
         val endCol = span.last + 1
@@ -2998,7 +2998,6 @@ internal class TerminalEmulatorImpl(
     }
 
     companion object {
-        private const val MAX_URL_SCAN_CONTINUATION_ROWS = 6
         private const val SYNC_UPDATE_TIMEOUT_MS = 250L
         private const val ALT_RESIZE_LISTEN_WINDOW_MS = 2_500L
         private const val ALT_RESIZE_INITIAL_LATCH_MS = 180L

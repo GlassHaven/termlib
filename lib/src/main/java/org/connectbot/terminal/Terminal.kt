@@ -1248,6 +1248,8 @@ internal fun TerminalWithAccessibility(
 
             override fun isRowSoftWrapped(row: Int): Boolean = selectionManager.isRowSoftWrapped(screenState.snapshot, row, screenState.scrollbackPosition)
 
+            override fun getDetectedUrlSpanAt(row: Int, col: Int): SelectionRange? = screenState.getDetectedUrlSpanAt(row, col, terminalEmulator.autoDetectUrls)
+
             override fun shiftSelectionStartByRows(delta: Int) {
                 selectionManager.shiftSelectionStartByRows(delta)
             }
@@ -3433,19 +3435,22 @@ internal fun TerminalWithAccessibility(
                                             if (hyperlinkUrl != null) {
                                                 val isOsc8 = screenState.getVisibleLine(tapRow)
                                                     .getHyperlinkUrlAt(tapCol, autoDetectUrls = false) != null
-                                                val singleRowContainsFull = screenState.getVisibleLine(tapRow)
-                                                    .columnText.contains(hyperlinkUrl)
                                                 val shouldProbeUnwrap = !isOsc8 &&
                                                     terminalEmulator.isAltScreenActive() &&
                                                     screenState.scrollbackPosition == 0 &&
                                                     terminalEmulator.dimensions.columns < TerminalEmulatorImpl.URL_PROBE_COLS &&
-                                                    (
-                                                        !singleRowContainsFull ||
-                                                            hyperlinkUrl.length >= (screenState.snapshot.cols - 8).coerceAtLeast(16)
-                                                        )
+                                                    screenState.isUrlPotentiallyClippedAt(
+                                                        tapRow,
+                                                        tapCol,
+                                                        terminalEmulator.autoDetectUrls,
+                                                    )
                                                 if (shouldProbeUnwrap) {
                                                     scope.launch {
-                                                        val unwrapped = terminalEmulator.probeUnwrappedUrlViaTemporaryResize(hyperlinkUrl)
+                                                        val unwrapped = terminalEmulator.probeUnwrappedUrlViaTemporaryResize(
+                                                            initialUrl = hyperlinkUrl,
+                                                            tapRow = tapRow,
+                                                            tapCol = tapCol,
+                                                        )
                                                         currentOnHyperlinkClick(unwrapped)
                                                     }
                                                 } else {

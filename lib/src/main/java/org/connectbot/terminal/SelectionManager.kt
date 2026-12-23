@@ -152,6 +152,13 @@ interface SelectionController {
     fun isRowSoftWrapped(row: Int): Boolean = false
 
     /**
+     * Return the full multi-row [SelectionRange] of an auto-detected URL covering
+     * visible viewport cell ([row], [col]), or `null` if none covers that cell.
+     * Default `null` so existing test doubles compile.
+     */
+    fun getDetectedUrlSpanAt(row: Int, col: Int): SelectionRange? = null
+
+    /**
      * Shift the selection's start anchor's row by [delta]. Used by the
      * Compose gesture handler during drag-extend with edge-zone
      * auto-scroll (see Terminal.kt GestureType.Selection): each scroll

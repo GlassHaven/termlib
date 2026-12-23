@@ -66,11 +66,24 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
 
     private val structural: Array<BooleanArray> by lazy { computeStructural() }
 
-    /** See [isSaturatedUrlRow] / [isMarginSaturatedUrlRow] — a row the wrap filled edge to edge (or margin to margin). */
-    private fun isSaturatedRow(r: Int): Boolean = r in 0 until rows && (
-        isSaturatedUrlRow(cols) { cellChar[r][it] } ||
-            isMarginSaturatedUrlRow(cols) { cellChar[r][it] }
-        )
+    /** See [isSaturatedUrlRow] / [isFrameSaturatedUrlRow] — a row the wrap filled within its frame or block. */
+    private fun isSaturatedRow(r: Int): Boolean {
+        if (r !in 0 until rows) return false
+        if (isSaturatedUrlRow(cols) { cellChar[r][it] } || isMarginSaturatedUrlRow(cols) { cellChar[r][it] }) {
+            return true
+        }
+        // Frame-bounded saturation (e.g. tmux vertical split pane or centered wide-margin modal box).
+        var segStart = 0
+        while (segStart < cols) {
+            while (segStart < cols && structural[r][segStart]) segStart++
+            if (segStart >= cols) break
+            var segEnd = segStart
+            while (segEnd < cols && !structural[r][segEnd]) segEnd++
+            if (isFrameSaturatedUrlRow(segStart, segEnd) { cellChar[r][it] }) return true
+            segStart = segEnd + 1
+        }
+        return false
+    }
 
     /** Entry point. Returns the full URL covering the tap, or null. */
     fun detect(tapRow: Int, tapCol: Int): String? {
@@ -179,26 +192,7 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
     // Structural column detection
     // ------------------------------------------------------------------
 
-    private fun computeStructural(): Array<BooleanArray> {
-        val mask = Array(rows) { BooleanArray(cols) }
-        for (c in 0 until cols) {
-            var r = 0
-            while (r < rows) {
-                val ch = cellChar[r][c]
-                if (ch.isBlobUrlSafe() || ch.isWhitespace()) {
-                    r++
-                    continue
-                }
-                var runEnd = r
-                while (runEnd + 1 < rows && cellChar[runEnd + 1][c] == ch) runEnd++
-                if (runEnd - r >= 1) {
-                    for (rr in r..runEnd) mask[rr][c] = true
-                }
-                r = runEnd + 1
-            }
-        }
-        return mask
-    }
+    private fun computeStructural(): Array<BooleanArray> = computeVerticalFrameMask(rows, cols) { r, c -> cellChar[r][c] }
 
     // ------------------------------------------------------------------
     // Row-level helpers
@@ -288,11 +282,11 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
         // the margin-wrap acceptance so a full-width URL row doesn't glue
         // to an unrelated URL printed directly below it.
         val curText = rowAsString(curRow)
-        if (curText.contains("://")) return null
+        if (curText.contains("://") || looksLikeTuiClipIndicator(curText)) return null
 
-        // Margin wrap — continuation accepted with no structural-char
+        // Margin or pane-frame wrap — continuation accepted with no structural-char
         // requirement.
-        if (prevUrlEnd == cols - 1) return curStart
+        if (prevUrlEnd == rightFrame - 1) return curStart
 
         // Non-margin wrap: if the URL on prevRow did not reach the right
         // edge (or right frame boundary) because other text followed it on
@@ -389,7 +383,11 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
             // Indented prose is excluded — it carries more words, so the rest
             // of the line is not blank.
             val wholeRestBlank = (runEnd until cols).all { cellChar[curRow][it].isWhitespace() }
-            val hangingIndentTail = curStart > 0 && wholeRestBlank && runLen in 1..(cols / 2)
+            val anchorLineFirstNonBlank = (0 until cols).firstOrNull { !cellChar[anchorRow][it].isWhitespace() } ?: 0
+            val hangingIndentTail = curStart > 0 &&
+                wholeRestBlank &&
+                runLen in 1..(cols / 2) &&
+                (curStart > anchorLineFirstNonBlank || roomOnPrevRow <= 10)
             // Second fallback, for a break inside a filename with prose
             // following it on the same row — the shape above requires the tail
             // to sit alone on its line, which a wrapped paragraph never does.
@@ -404,7 +402,10 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
             // together — `…/foo/bar` above `README.md and 3 other files`
             // became `…/foo/barREADME.md`.
             val fileTail = runLen > roomOnPrevRow &&
-                looksLikeWrappedFileTail(String(cellChar[curRow], curStart, runEnd - curStart))
+                (
+                    looksLikeWrappedFileTail(String(cellChar[curRow], curStart, runEnd - curStart)) ||
+                        looksLikeOpaqueUrlTokenTail(String(cellChar[curRow], curStart, runEnd - curStart))
+                    )
             if (!hangingIndentTail && !fileTail) return null
         }
 
@@ -445,15 +446,10 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
         var c = start
         var last = -1
         while (c < cols) {
+            if (structural[r][c]) break
             val ch = cellChar[r][c]
             if (ch.isBlobUrlSafe()) {
                 last = c
-                c++
-                continue
-            }
-            // Structural columns count as pass-through for span computation;
-            // the URL-safe run can resume after them.
-            if (structural[r][c]) {
                 c++
                 continue
             }
@@ -497,18 +493,13 @@ internal class UrlBlobDetector(private val state: TerminalScreenState) {
     }
 
     /**
-     * Blob-local URL-safeness: like [Char.isUrlSafe] but excludes balanced-
-     * punctuation characters that tool output wraps around URLs — `(` `)`
-     * `[` `]` `{` `}`. Within the blob detector we prefer to treat these
-     * as terminators even though [TerminalLine.URL_REGEX] allows them
-     * through, because log output like "Bash(curl URL)" is much more
-     * common than Wikipedia-style URLs containing balanced parens.
-     *
-     * Quotes are excluded too (#791) — [Char.isUrlSafe] already dropped
-     * `'`, and a blob run must not resurrect it or the two detectors
-     * disagree about where the URL ends.
+     * Blob-local URL-safeness: matches [Char.isUrlSafe] except `[]` so balanced
+     * parentheses in URLs (`Function_(mathematics)`) stay intact across wrapped
+     * rows while [trimDetectedUrl] strips any unmatched trailing `)` from
+     * surrounding tool output like `Bash(curl https://...)`. Quotes remain
+     * excluded (#791).
      */
-    private fun Char.isBlobUrlSafe(): Boolean = isLetterOrDigit() || this in "/:@!$&*+,;=-._~%?#"
+    private fun Char.isBlobUrlSafe(): Boolean = isLetterOrDigit() || this in "/:@!$&()*+,;=-._~%?#"
 
     companion object {
         private val ANCHORS = listOf("https://", "http://", "ftp://")

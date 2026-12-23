@@ -42,17 +42,12 @@ import androidx.compose.runtime.setValue
 internal class TerminalScreenState(
     initialSnapshot: TerminalSnapshot,
 ) {
-    private data class DetectedUrl(
-        val row: Int,
-        val range: IntRange,
-        val url: String,
-    )
-
     private var cachedSequenceNumber = -1L
     private var cachedScrollbackPosition = -1
     private var cachedAutoDetect = false
     private var cachedHasAnyUrls = false
     private var cachedUrlGrid = Array(0) { arrayOfNulls<String>(0) }
+    private var cachedUrlBlocks: List<ResolvedUrlBlock> = emptyList()
 
     private companion object {
         val EMPTY_URL_ROW = emptyArray<String?>()
@@ -204,6 +199,44 @@ internal class TerminalScreenState(
     }
 
     /**
+     * Return the full multi-row [SelectionRange] of the auto-detected URL covering
+     * visible ([row], [col]), or `null` if no detected URL covers that cell.
+     */
+    fun getDetectedUrlSpanAt(row: Int, col: Int, autoDetectUrls: Boolean): SelectionRange? {
+        val snap = snapshot
+        val scrollPos = scrollbackPosition
+        if (!autoDetectUrls || row !in 0 until snap.rows || col !in 0 until snap.cols) return null
+        ensureUrlCache(snap, scrollPos, autoDetectUrls)
+        return cachedUrlBlocks.firstOrNull { it.contains(row, col) }?.toSelectionRange()
+    }
+
+    /**
+     * True when the plain-text URL covering visible ([row], [col]) shows on-screen
+     * signs of being cut off by a TUI scrollbox or viewport boundary (warranting the
+     * alternate-screen temporary-resize unwrap probe). Returns `false` for links
+     * whose final row terminates mid-line with trailing blank space (#1006).
+     */
+    fun isUrlPotentiallyClippedAt(row: Int, col: Int, autoDetectUrls: Boolean): Boolean {
+        val snap = snapshot
+        val scrollPos = scrollbackPosition
+        if (!autoDetectUrls || row !in 0 until snap.rows || col !in 0 until snap.cols) return false
+        ensureUrlCache(snap, scrollPos, autoDetectUrls)
+        val block = cachedUrlBlocks.firstOrNull { it.contains(row, col) } ?: return false
+        return block.isPotentiallyClipped(snap.rows, snap.cols) { r ->
+            getVisibleLineFrom(snap, scrollPos, r)
+        }
+    }
+
+    private fun ensureUrlCache(snap: TerminalSnapshot, scrollPos: Int, autoDetect: Boolean) {
+        if (snap.sequenceNumber != cachedSequenceNumber ||
+            scrollPos != cachedScrollbackPosition ||
+            autoDetect != cachedAutoDetect
+        ) {
+            rebuildUrlCache(snap, scrollPos, autoDetect)
+        }
+    }
+
+    /**
      * Return the cached auto-detected URL grid for visible [row] (one entry per column,
      * non-null iff that cell belongs to an auto-detected single- or multi-line URL),
      * or `null` when [autoDetectUrls] is disabled or [row] is out of bounds.
@@ -221,12 +254,7 @@ internal class TerminalScreenState(
     ): Array<String?>? {
         if (!autoDetectUrls || row !in 0 until snap.rows) return null
 
-        if (snap.sequenceNumber != cachedSequenceNumber ||
-            scrollPos != cachedScrollbackPosition ||
-            autoDetectUrls != cachedAutoDetect
-        ) {
-            rebuildUrlCache(snap, scrollPos, autoDetect = true)
-        }
+        ensureUrlCache(snap, scrollPos, autoDetect = true)
 
         return when {
             !cachedHasAnyUrls -> EMPTY_URL_ROW
@@ -246,19 +274,17 @@ internal class TerminalScreenState(
 
         if (!autoDetect) {
             cachedHasAnyUrls = false
+            cachedUrlBlocks = emptyList()
             return
         }
 
         val numRows = snap.rows
         val cols = snap.cols
-        var hasAnyAnchor = false
-        for (row in 0 until numRows) {
-            if (getVisibleLineFrom(snap, scrollPos, row).autoDetectedUrls.isNotEmpty()) {
-                hasAnyAnchor = true
-                break
-            }
+        val blocks = UrlGridResolver.resolve(numRows, cols) { r ->
+            getVisibleLineFrom(snap, scrollPos, r)
         }
-        if (!hasAnyAnchor) {
+        cachedUrlBlocks = blocks
+        if (blocks.isEmpty()) {
             cachedHasAnyUrls = false
             return
         }
@@ -272,210 +298,17 @@ internal class TerminalScreenState(
             }
         }
 
-        val list = mutableListOf<DetectedUrl>()
-        val visited = Array(numRows) { BooleanArray(cols) }
-
-        for (row in 0 until numRows) {
-            val line = getVisibleLineFrom(snap, scrollPos, row)
-
-            for ((anchorCol, _, _) in line.autoDetectedUrls) {
-                if (anchorCol !in 0 until cols) continue
-                if (visited[row][anchorCol]) continue
-
-                val spans = buildWrappedUrlSpans(snap, scrollPos, row, anchorCol)
-                if (spans.isNotEmpty()) {
-                    val joined = StringBuilder()
-                    for ((spanRow, span) in spans.toSortedMap()) {
-                        joined.append(readUrlSpan(snap, scrollPos, spanRow, span))
-                        for (c in span) {
-                            if (spanRow in 0 until numRows && c in 0 until cols) {
-                                visited[spanRow][c] = true
-                            }
+        for (block in blocks) {
+            for ((spanRow, range) in block.rowSpans) {
+                if (spanRow in 0 until numRows) {
+                    for (col in range) {
+                        if (col in 0 until cols) {
+                            cachedUrlGrid[spanRow][col] = block.url
                         }
                     }
-
-                    val trimmedUrl = TerminalLine.URL_REGEX.findAll(joined).firstOrNull()?.value?.trimDetectedUrl()
-                    if (!trimmedUrl.isNullOrEmpty()) {
-                        mapUrlToSpans(spans, trimmedUrl, list)
-                    }
                 }
             }
         }
-
-        for (detected in list) {
-            if (detected.row in 0 until numRows) {
-                for (col in detected.range) {
-                    if (col in 0 until cols) {
-                        cachedUrlGrid[detected.row][col] = detected.url
-                    }
-                }
-            }
-        }
-    }
-
-    private fun mapUrlToSpans(spans: Map<Int, IntRange>, trimmedUrl: String, list: MutableList<DetectedUrl>) {
-        var remainingLength = trimmedUrl.length
-        for ((spanRow, span) in spans.toSortedMap()) {
-            if (remainingLength <= 0) break
-            val spanLength = span.last - span.first + 1
-            val takeLength = minOf(remainingLength, spanLength)
-            if (takeLength > 0) {
-                val range = span.first until (span.first + takeLength)
-                list.add(DetectedUrl(spanRow, range, trimmedUrl))
-            }
-            remainingLength -= takeLength
-        }
-    }
-
-    private fun buildWrappedUrlSpans(
-        snap: TerminalSnapshot,
-        scrollPos: Int,
-        anchorRow: Int,
-        anchorCol: Int,
-    ): Map<Int, IntRange> {
-        val spans = linkedMapOf<Int, IntRange>()
-        var row = anchorRow
-        var startCol = anchorCol
-
-        val anchorText = getVisibleLineFrom(snap, scrollPos, anchorRow).columnText
-        var anchorEndCol = anchorCol
-        while (anchorEndCol < anchorText.length && anchorText[anchorEndCol].isUrlSafe()) {
-            anchorEndCol++
-        }
-        val anchorTrimmedEnd = anchorText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
-        val anchorBoxWrapped = anchorCol in 0..4 &&
-            (snap.cols - anchorEndCol) in 0..4 &&
-            anchorEndCol == anchorTrimmedEnd &&
-            anchorEndCol - anchorCol >= (snap.cols - 8).coerceAtLeast(12)
-
-        // The row cap applies only to AMBIGUOUS continuations. A row that is
-        // URL-safe in every column (or margin-to-margin inside a narrow TUI box)
-        // was run straight through by the wrap and cannot be prose (a single
-        // space would disqualify it), so walking past it costs none of the
-        // safety the cap buys.
-        while (row < snap.rows &&
-            ((row - anchorRow) < MAX_URL_CONTINUATION_ROWS || isSaturatedRow(snap, scrollPos, row - 1))
-        ) {
-            val text = getVisibleLineFrom(snap, scrollPos, row).columnText
-            if (startCol !in text.indices || !text[startCol].isUrlSafe()) break
-
-            var endCol = startCol
-            while (endCol < text.length && text[endCol].isUrlSafe()) {
-                endCol++
-            }
-
-            val nextStart = continuationStart(
-                snap = snap,
-                scrollPos = scrollPos,
-                anchorRow = anchorRow,
-                previousRow = row,
-                previousStartCol = startCol,
-                previousEndCol = endCol,
-                anchorCol = anchorCol,
-                anchorEndCol = anchorEndCol,
-                anchorBoxWrapped = anchorBoxWrapped,
-            )
-            if (nextStart != null) {
-                spans[row] = startCol until endCol
-                row++
-                startCol = nextStart
-            } else {
-                val runStr = text.substring(startCol, endCol)
-                val trimmed = runStr.trimDetectedUrl()
-                if (trimmed.isNotEmpty()) {
-                    spans[row] = startCol until (startCol + trimmed.length)
-                }
-                break
-            }
-        }
-
-        return spans
-    }
-
-    /** See [isSaturatedUrlRow] / [isMarginSaturatedUrlRow] — a row the wrap filled edge to edge (or margin to margin). */
-    private fun isSaturatedRow(snap: TerminalSnapshot, scrollPos: Int, row: Int): Boolean {
-        if (row !in 0 until snap.rows) return false
-        val text = getVisibleLineFrom(snap, scrollPos, row).columnText
-        if (text.length < snap.cols) return false
-        return isSaturatedUrlRow(snap.cols) { text[it] } ||
-            isMarginSaturatedUrlRow(snap.cols) { text[it] }
-    }
-
-    private fun continuationStart(
-        snap: TerminalSnapshot,
-        scrollPos: Int,
-        anchorRow: Int,
-        previousRow: Int,
-        previousStartCol: Int,
-        previousEndCol: Int,
-        anchorCol: Int,
-        anchorEndCol: Int,
-        anchorBoxWrapped: Boolean,
-    ): Int? {
-        if (previousRow + 1 >= snap.rows) return null
-
-        val previousLine = getVisibleLineFrom(snap, scrollPos, previousRow)
-        val previousText = previousLine.columnText
-
-        val previousTrimmedEnd = previousText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
-        if (previousTrimmedEnd <= 0 || previousEndCol < previousTrimmedEnd) return null
-
-        val nextRow = previousRow + 1
-        val nextText = getVisibleLineFrom(snap, scrollPos, nextRow).columnText
-        val start = firstUrlSafeAfterPrefix(nextText) ?: return null
-
-        var end = start
-        while (end < nextText.length && nextText[end].isUrlSafe()) {
-            end++
-        }
-        val run = nextText.substring(start, end)
-        val trimmedRun = run.trimDetectedUrl()
-        if (trimmedRun.isEmpty()) return null
-
-        // A row carrying its own URL scheme is a new URL, never a
-        // continuation — two independent URLs printed on adjacent rows must
-        // not be joined even when the first row runs to the right margin.
-        if (run.contains("://")) return null
-
-        val nextTrimmedEnd = nextText.indexOfLast { it != '\u0000' && !it.isWhitespace() } + 1
-        val alignedBoxWrap = anchorBoxWrapped &&
-            previousStartCol == anchorCol &&
-            (snap.cols - previousEndCol) in 0..4 &&
-            start == anchorCol &&
-            end == nextTrimmedEnd &&
-            ((snap.cols - end) in 0..4 || run.any { !it.isLetter() })
-
-        val rowFilled = previousEndCol >= snap.cols || previousLine.softWrapped || alignedBoxWrap
-
-        val prevEndsWithDelimiter = previousEndCol > 0 &&
-            previousText[previousEndCol - 1] in "/?&=#" &&
-            !(previousText[previousEndCol - 1] == '/' && run.startsWith('/'))
-        val nextStartsWithQueryOrFragment = run.isNotEmpty() && run[0] in "?&#"
-        val previousRun = previousText.substring(0, previousEndCol)
-        val previousWouldTrim = previousRun.trimDetectedUrl().length < previousRun.length
-        val midBoxDotWrap = alignedBoxWrap &&
-            (anchorCol > 0 || anchorEndCol < snap.cols || previousRow > anchorRow)
-        val rowFilledContinuation = rowFilled &&
-            (!previousWouldTrim || midBoxDotWrap || prevEndsWithDelimiter || nextStartsWithQueryOrFragment)
-        val continues = rowFilledContinuation || prevEndsWithDelimiter || nextStartsWithQueryOrFragment
-
-        return if (continues) start else null
-    }
-
-    private fun firstUrlSafeAfterPrefix(text: String): Int? {
-        for (index in text.indices) {
-            val ch = text[index]
-            if (ch == '\u0000' || ch.isWhitespace()) continue
-            if (ch.isUrlPrefixDecoration()) continue
-            return if (ch.isUrlSafe()) index else null
-        }
-        return null
-    }
-
-    private fun readUrlSpan(snap: TerminalSnapshot, scrollPos: Int, row: Int, span: IntRange): String {
-        val text = getVisibleLineFrom(snap, scrollPos, row).columnText
-        val end = (span.last + 1).coerceAtMost(text.length)
-        return if (span.first < end) text.substring(span.first, end) else ""
     }
 
     /**
@@ -533,8 +366,6 @@ internal class TerminalScreenState(
         }
     }
 }
-
-private const val MAX_URL_CONTINUATION_ROWS = 6
 
 /**
  * Remember a TerminalScreenState that observes the given TerminalEmulator.
