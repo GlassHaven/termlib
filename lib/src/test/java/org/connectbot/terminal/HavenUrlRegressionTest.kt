@@ -739,4 +739,24 @@ class HavenUrlRegressionTest {
         assertFalse(isUnderlined(wrapped, row = 0, col = 5, autoDetect = false))
         assertFalse(isUnderlined(wrapped, row = 1, col = 0, autoDetect = false))
     }
+
+    @Test
+    fun `trailing slash url does not absorb next bullet item label`() {
+        // prusa tmux pane (60 cols): a URL ending in `/` at end of a bullet
+        // line must not join the next bullet's first word ("Raw") onto it.
+        val row0 = "  • Control UI + live view: http://ian-quieter.lan:8612/"
+        val row1 = "  • Raw MJPEG stream: http://ian-quieter.lan:8612/stream"
+        val state = screenState(60, row0, row1)
+        val anchor = row0.indexOf("http://")
+        assertEquals(
+            "http://ian-quieter.lan:8612/",
+            state.getHyperlinkUrlAt(row = 0, col = anchor, autoDetectUrls = true),
+        )
+        // The next bullet's own URL still resolves on its own row.
+        val anchor1 = row1.indexOf("http://")
+        assertEquals(
+            "http://ian-quieter.lan:8612/stream",
+            state.getHyperlinkUrlAt(row = 1, col = anchor1, autoDetectUrls = true),
+        )
+    }
 }

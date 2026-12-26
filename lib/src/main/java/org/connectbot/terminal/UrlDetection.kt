@@ -622,6 +622,14 @@ internal object UrlGridResolver {
             endExclusive = frameRight,
             frameMask = frameMask,
         ) ?: return null
+        // A bullet glyph before the candidate start marks a new list item,
+        // not a wrap continuation: `http://host:8612/` followed by
+        // `• Raw MJPEG stream: …` must not become `…/8612/Raw`. (Box-drawing
+        // and `⎿` decorations are continuation markers, not bullets.)
+        val nextFirstNonBlank = firstNonBlankInRange(nextText, frameLeft, frameRight)
+        if (nextFirstNonBlank < start &&
+            nextText[nextFirstNonBlank] in "•●"
+        ) return null
 
         var end = start
         while (end < nextText.length &&
