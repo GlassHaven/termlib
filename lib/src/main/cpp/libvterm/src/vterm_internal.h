@@ -69,6 +69,7 @@ struct VTermState
   /* Current cursor position */
   VTermPos pos;
 
+  VTermPos text_end; /* HAVEN PATCH: see vterm_state_get_text_end() */
   int at_phantom; /* True if we're on the "81st" phantom column to defer a wraparound */
 
   int scrollregion_top;

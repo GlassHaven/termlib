@@ -475,6 +475,10 @@ void  vterm_state_set_xtversion(VTermState *state, const char *identity);
 void vterm_state_reset(VTermState *state, int hard);
 void vterm_state_get_cursorpos(const VTermState *state, VTermPos *cursorpos);
 int  vterm_state_is_at_phantom(const VTermState *state);
+/* HAVEN PATCH: where the last printed text ended. The column is the row width when
+ * the text filled the row. Cursor movement does not change it. */
+void vterm_state_get_text_end(const VTermState *state, VTermPos *pos);
+void vterm_state_set_text_end(VTermState *state, VTermPos pos);
 void vterm_state_get_default_colors(const VTermState *state, VTermColor *default_fg, VTermColor *default_bg);
 void vterm_state_get_palette_color(const VTermState *state, int index, VTermColor *col);
 void vterm_state_set_default_colors(VTermState *state, const VTermColor *default_fg, const VTermColor *default_bg);

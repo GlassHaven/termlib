@@ -879,6 +879,29 @@ int Terminal::getRowRuns(JNIEnv* env, int row, jobjectArray runObjects) {
     return filledRuns | flags;
 }
 
+std::u16string Terminal::getCellText(int row, int startCol, int endCol) const {
+    std::u16string text;
+    if (!mVts || row < 0 || row >= mRows) return text;
+    for (int col = 0; col < endCol && col < mCols;) {
+        VTermScreenCell cell;
+        vterm_screen_get_cell(mVts, { row, col }, &cell);
+        if (col >= startCol) {
+            if (cell.chars[0] == 0) text += u' ';  // same as getRowRuns()
+            for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i]; i++) {
+                const uint32_t codepoint = cell.chars[i];
+                if (codepoint > 0xFFFF) {
+                    text += static_cast<char16_t>(0xD800 + ((codepoint - 0x10000) >> 10));
+                    text += static_cast<char16_t>(0xDC00 + ((codepoint - 0x10000) & 0x3FF));
+                } else {
+                    text += static_cast<char16_t>(codepoint);
+                }
+            }
+        }
+        col += cell.width == 2 ? 2 : 1;
+    }
+    return text;
+}
+
 // Callback implementations
 int Terminal::termDamage(VTermRect rect, void* user) {
     auto* term = static_cast<Terminal*>(user);
@@ -911,6 +934,15 @@ int Terminal::termBell(void* user) {
 
 int Terminal::termSbPushline(int cols, const VTermScreenCell* cells, bool softWrapped, int scrollEndRow, void* user) {
     auto* term = static_cast<Terminal*>(user);
+    // The end of an open link's text moves up with its row, as its start does in
+    // OscParser.onScrollRegionUp().
+    VTermState* state = vterm_obtain_state(term->mVt);
+    VTermPos textEnd;
+    vterm_state_get_text_end(state, &textEnd);
+    if (textEnd.row < scrollEndRow) {
+        textEnd.row--;
+        vterm_state_set_text_end(state, textEnd);
+    }
     term->invokePushScrollbackLine(cols, cells, softWrapped, scrollEndRow);
     return 1;
 }
@@ -988,8 +1020,19 @@ int Terminal::termOscFallback(int command, VTermStringFragment frag, void* user)
         int cursorRow, cursorCol;
         if (term->mOscCommand == 8) {
             // For OSC 8, use the position saved at frag.initial
-            cursorRow = term->mOscCursorPos.row;
-            cursorCol = term->mOscCursorPos.col;
+            // A link ends where its text ended. tmux moves the cursor to the next
+            // changed cell before it closes the link, and the cells it moves over
+            // do not belong to the link.
+            VTermState* state = vterm_obtain_state(term->mVt);
+            VTermPos pos = term->mOscCursorPos;
+            const bool closesLink = term->mOscData.find(';') == term->mOscData.size() - 1;
+            if (closesLink) {
+                vterm_state_get_text_end(state, &pos);
+            } else {
+                vterm_state_set_text_end(state, pos);
+            }
+            cursorRow = pos.row;
+            cursorCol = pos.col;
         } else {
             // For other OSC commands, get current cursor position
             VTermState* state = vterm_obtain_state(term->mVt);
@@ -1898,6 +1941,13 @@ Java_org_connectbot_terminal_TerminalNative_nativeGetCellRun(JNIEnv* env, jobjec
     auto* term = reinterpret_cast<Terminal*>(ptr);
     Terminal::CallbackScope scope(*term, env, callbacks);
     return term->getCellRun(env, row, col, runObject);
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_connectbot_terminal_TerminalNative_nativeGetCellText(JNIEnv* env, jobject /* thiz */,
+                                                              jlong ptr, jint row, jint startCol, jint endCol) {
+    const std::u16string text = reinterpret_cast<Terminal*>(ptr)->getCellText(row, startCol, endCol);
+    return env->NewString(reinterpret_cast<const jchar*>(text.data()), static_cast<jsize>(text.size()));
 }
 
 JNIEXPORT jint JNICALL
