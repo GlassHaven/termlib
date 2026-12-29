@@ -879,6 +879,29 @@ int Terminal::getRowRuns(JNIEnv* env, int row, jobjectArray runObjects) {
     return filledRuns | flags;
 }
 
+std::u16string Terminal::getCellText(int row, int startCol, int endCol) const {
+    std::u16string text;
+    if (!mVts || row < 0 || row >= mRows) return text;
+    for (int col = 0; col < endCol && col < mCols;) {
+        VTermScreenCell cell;
+        vterm_screen_get_cell(mVts, { row, col }, &cell);
+        if (col >= startCol) {
+            if (cell.chars[0] == 0) text += u' ';  // same as getRowRuns()
+            for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i]; i++) {
+                const uint32_t codepoint = cell.chars[i];
+                if (codepoint > 0xFFFF) {
+                    text += static_cast<char16_t>(0xD800 + ((codepoint - 0x10000) >> 10));
+                    text += static_cast<char16_t>(0xDC00 + ((codepoint - 0x10000) & 0x3FF));
+                } else {
+                    text += static_cast<char16_t>(codepoint);
+                }
+            }
+        }
+        col += cell.width == 2 ? 2 : 1;
+    }
+    return text;
+}
+
 // Callback implementations
 int Terminal::termDamage(VTermRect rect, void* user) {
     auto* term = static_cast<Terminal*>(user);
@@ -1898,6 +1921,13 @@ Java_org_connectbot_terminal_TerminalNative_nativeGetCellRun(JNIEnv* env, jobjec
     auto* term = reinterpret_cast<Terminal*>(ptr);
     Terminal::CallbackScope scope(*term, env, callbacks);
     return term->getCellRun(env, row, col, runObject);
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_connectbot_terminal_TerminalNative_nativeGetCellText(JNIEnv* env, jobject /* thiz */,
+                                                              jlong ptr, jint row, jint startCol, jint endCol) {
+    const std::u16string text = reinterpret_cast<Terminal*>(ptr)->getCellText(row, startCol, endCol);
+    return env->NewString(reinterpret_cast<const jchar*>(text.data()), static_cast<jsize>(text.size()));
 }
 
 JNIEXPORT jint JNICALL

@@ -177,8 +177,13 @@ internal class TerminalNative(
      * - bit 29 ([ROW_RUNS_THIS_CONT_BIT]): true if `row` itself has continuation=1
      * - bit 30 ([ROW_RUNS_NEXT_CONT_BIT]): true if `row + 1` has continuation=1 (`softWrapped`)
      */
-    fun getRowRuns(row: Int, runs: Array<CellRun>): Int =
-        withPtr { nativeGetRowRuns(it, checkNotNull(callbacks), row, runs) }
+    fun getRowRuns(row: Int, runs: Array<CellRun>): Int = withPtr { nativeGetRowRuns(it, checkNotNull(callbacks), row, runs) }
+
+    /**
+     * Text of the cells in columns [startCol, endCol) of one row, as it is now.
+     * Unlike the other calls, this one is safe inside a [TerminalCallbacks] callback.
+     */
+    fun getCellText(row: Int, startCol: Int, endCol: Int): String = withPtr { nativeGetCellText(it, row, startCol, endCol) }
 
     /**
      * Set ANSI palette colors (indices 0-15).
@@ -292,6 +297,7 @@ internal class TerminalNative(
     private external fun nativeDispatchCharacter(ptr: Long, callbacks: TerminalCallbacks, modifiers: Int, character: Int): Boolean
     private external fun nativeGetCellRun(ptr: Long, callbacks: TerminalCallbacks, row: Int, col: Int, run: CellRun): Int
     private external fun nativeGetRowRuns(ptr: Long, callbacks: TerminalCallbacks, row: Int, runs: Array<CellRun>): Int
+    private external fun nativeGetCellText(ptr: Long, row: Int, startCol: Int, endCol: Int): String
     private external fun nativeSetPaletteColors(ptr: Long, callbacks: TerminalCallbacks, colors: IntArray, count: Int): Int
     private external fun nativeSetDefaultColors(ptr: Long, callbacks: TerminalCallbacks, fgColor: Int, bgColor: Int): Int
     private external fun nativeGetLineContinuation(ptr: Long, callbacks: TerminalCallbacks, row: Int): Boolean

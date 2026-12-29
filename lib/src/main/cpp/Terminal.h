@@ -89,6 +89,11 @@ public:
     int getCellRun(JNIEnv* env, int row, int col, jobject runObject);
     int getRowRuns(JNIEnv* env, int row, jobjectArray runObjects);
 
+    // Text of the cells in columns [startCol, endCol) of one row. Takes no lock, so
+    // that a callback can read the screen while libvterm parses: the caller must
+    // hold the TerminalNative monitor, which serializes every other entrypoint.
+    std::u16string getCellText(int row, int startCol, int endCol) const;
+
     // Line info retrieval (for continuation/soft-wrap detection)
     bool getLineContinuation(int row);
 

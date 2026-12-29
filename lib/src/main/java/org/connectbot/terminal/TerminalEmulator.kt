@@ -1806,7 +1806,7 @@ internal class TerminalEmulatorImpl(
             // Preserve semantic segments from line 0 (the line being scrolled out)
             // before shifting remaining segments within the scroll region.
             val baseLine0Segments = if (currentLines.isNotEmpty()) {
-                currentLines[0].semanticSegments
+                currentLines[0].semanticSegments.filter { scrolledOutTextStillMatches(it, cellList) }
             } else {
                 emptyList()
             }
@@ -2232,6 +2232,12 @@ internal class TerminalEmulatorImpl(
                     semanticType = semanticType,
                     metadata = metadata,
                     promptId = promptId,
+                    // Read now: later output in the same batch can replace this text.
+                    linkedText = if (semanticType == SemanticType.HYPERLINK) {
+                        terminalNative.getCellText(row, startCol, endCol)
+                    } else {
+                        null
+                    },
                 ),
             )
 
@@ -2429,20 +2435,19 @@ internal class TerminalEmulatorImpl(
         }
 
         val line = currentLines[row]
+        val newSegment = segment.toSemanticSegment()
         if (segment.semanticType == SemanticType.HYPERLINK) {
             if (!isValidCellRange(segment.startCol, segment.endCol, line.cells.size)) return@synchronized
             val linkedText = cellText(line.cells, segment.startCol, segment.endCol)
-            if (linkedText.all { it == '\u0000' || it.isWhitespace() }) return@synchronized
+            // Other text, or none, took these cells after the link closed.
+            if (linkedText.all { it == '\u0000' || it.isWhitespace() } || linkedText != segment.linkedText) {
+                // addSemanticSegment() put it on the line before the redraw was read.
+                currentLines = currentLines.toMutableList().apply {
+                    this[row] = line.copy(semanticSegments = line.semanticSegments - newSegment)
+                }
+                return@synchronized
+            }
         }
-
-        // Create new segment
-        val newSegment = SemanticSegment(
-            startCol = segment.startCol,
-            endCol = segment.endCol,
-            semanticType = segment.semanticType,
-            metadata = segment.metadata,
-            promptId = segment.promptId,
-        )
 
         if (newSegment in line.semanticSegments) {
             storeSegmentText(row, newSegment, line)
@@ -2644,6 +2649,8 @@ internal class TerminalEmulatorImpl(
         // were not touched by terminal text damage. This prevents stale OSC 8
         // links from surviving line redraws while allowing display-only
         // invalidations, such as palette changes, to keep semantic metadata.
+        // A resize or a palette change replaces the text damage queued before it,
+        // so a kept link must still have its own text under it.
         // Must synchronize to ensure visibility of segments added by addSemanticSegment
         synchronized(damageLock) {
             if (resizeGeneration != expectedResizeGen || row !in currentLines.indices) {
@@ -2658,7 +2665,10 @@ internal class TerminalEmulatorImpl(
                 val preservedSegments = if (damageRegion.preserveSegments || preserveMovedSegments) {
                     existingSegments.filter { segment ->
                         segment.endCol <= cells.size &&
-                            (!preserveMovedSegments || segmentTextStillMatches(row, segment, cells))
+                            (
+                                (!preserveMovedSegments && segment.semanticType != SemanticType.HYPERLINK) ||
+                                    segmentTextStillMatches(row, segment, cells)
+                                )
                     }
                 } else {
                     existingSegments.filter { segment ->
@@ -2964,12 +2974,27 @@ internal class TerminalEmulatorImpl(
         }
     }
 
+    /** Whether a segment of row 0 still belongs to that row's text as it enters the scrollback. */
+    private fun scrolledOutTextStillMatches(segment: SemanticSegment, cells: List<TerminalLine.Cell>): Boolean {
+        if (segment.semanticType != SemanticType.HYPERLINK) return true
+        val expected = pendingSemanticSegments.lastOrNull { it.row == 0 && it.toSemanticSegment() == segment }?.linkedText
+            ?: semanticSegmentTexts[SemanticSegmentKey(0, segment)]
+            ?: return true
+        // The pushed row has no blank cells at its end.
+        return cellText(cells, segment.startCol, segment.endCol).trimEnd() == expected.trimEnd()
+    }
+
     private fun isValidCellRange(startCol: Int, endCol: Int, cellCount: Int): Boolean = startCol >= 0 && endCol >= startCol && endCol <= cellCount
 
     private fun cellText(cells: List<TerminalLine.Cell>, startCol: Int, endCol: Int): String = buildString {
-        for (col in startCol until endCol) {
-            append(cells[col].char)
-            cells[col].combiningChars.forEach { append(it) }
+        var col = 0
+        for (cell in cells) {
+            if (col >= endCol) break
+            if (col >= startCol) {
+                append(cell.char)
+                cell.combiningChars.forEach { append(it) }
+            }
+            col += cell.width
         }
     }
 
@@ -3042,7 +3067,16 @@ private data class PendingSemanticSegment(
     val semanticType: SemanticType,
     val metadata: String?,
     val promptId: Int,
-)
+    val linkedText: String? = null,
+) {
+    fun toSemanticSegment() = SemanticSegment(
+        startCol = startCol,
+        endCol = endCol,
+        semanticType = semanticType,
+        metadata = metadata,
+        promptId = promptId,
+    )
+}
 
 private data class SemanticSegmentKey(
     val row: Int,
