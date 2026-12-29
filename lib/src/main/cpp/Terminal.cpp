@@ -934,6 +934,15 @@ int Terminal::termBell(void* user) {
 
 int Terminal::termSbPushline(int cols, const VTermScreenCell* cells, bool softWrapped, int scrollEndRow, void* user) {
     auto* term = static_cast<Terminal*>(user);
+    // The end of an open link's text moves up with its row, as its start does in
+    // OscParser.onScrollRegionUp().
+    VTermState* state = vterm_obtain_state(term->mVt);
+    VTermPos textEnd;
+    vterm_state_get_text_end(state, &textEnd);
+    if (textEnd.row < scrollEndRow) {
+        textEnd.row--;
+        vterm_state_set_text_end(state, textEnd);
+    }
     term->invokePushScrollbackLine(cols, cells, softWrapped, scrollEndRow);
     return 1;
 }
@@ -1011,8 +1020,19 @@ int Terminal::termOscFallback(int command, VTermStringFragment frag, void* user)
         int cursorRow, cursorCol;
         if (term->mOscCommand == 8) {
             // For OSC 8, use the position saved at frag.initial
-            cursorRow = term->mOscCursorPos.row;
-            cursorCol = term->mOscCursorPos.col;
+            // A link ends where its text ended. tmux moves the cursor to the next
+            // changed cell before it closes the link, and the cells it moves over
+            // do not belong to the link.
+            VTermState* state = vterm_obtain_state(term->mVt);
+            VTermPos pos = term->mOscCursorPos;
+            const bool closesLink = term->mOscData.find(';') == term->mOscData.size() - 1;
+            if (closesLink) {
+                vterm_state_get_text_end(state, &pos);
+            } else {
+                vterm_state_set_text_end(state, pos);
+            }
+            cursorRow = pos.row;
+            cursorCol = pos.col;
         } else {
             // For other OSC commands, get current cursor position
             VTermState* state = vterm_obtain_state(term->mVt);

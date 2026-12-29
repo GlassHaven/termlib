@@ -188,6 +188,30 @@ class StaleHyperlinkTest {
     }
 
     @Test
+    fun `a link ends with its text when the cursor moves before the link closes`() {
+        val open = "\u001B]8;id=tmux1;$url\u001B\\"
+        val close = "\u001B]8;;\u001B\\"
+        for (move in listOf("\u001B[10;5H", "\u001B[4;40H", "\u001B[2;5H", "\u001B[4;1H", "\r\n")) {
+            val emulator = terminal()
+            emulator.write(frame(reply))
+            emulator.settled()
+            emulator.write("\u001B[4;3H${open}end link${move}${close}ok")
+            assertEquals(move, mapOf(3 to "end link"), emulator.settled().links())
+        }
+        val emulator = terminal()
+        emulator.write(frame(reply))
+        emulator.write("\u001B[4;3H${open}\u001B[8;1H${close}text")
+        assertEquals("no text", emptyMap<Int, String>(), emulator.settled().links())
+    }
+
+    @Test
+    fun `a link at the end of a shell screen ends with its text after a scroll`() {
+        val emulator = terminal(alternateScreen = false)
+        emulator.write("\r\n".repeat(ROWS - 1) + "\u001B]8;;$url\u001B\\end link\r\n\u001B]8;;\u001B\\text")
+        assertEquals(mapOf(ROWS - 2 to "end link"), emulator.settled().links())
+    }
+
+    @Test
     fun `tap on an answer reaches the question, not an old link`() {
         val opened = mutableListOf<String>()
         val taps = mutableListOf<Int>()
@@ -229,6 +253,21 @@ class StaleHyperlinkTest {
         composeTestRule.runOnIdle {
             assertEquals("The tap opened an old link", listOf(url), opened.toList())
             assertTrue("The tap did not reach the question", taps.isNotEmpty())
+        }
+
+        // A link above the answers, and a changed cell below them, leave the answers alone.
+        val before = taps.size
+        composeTestRule.runOnIdle {
+            emulator.write("\u001B[1;1H\u001B]8;;$url\u001B\\a link\u001B[${size.rows};1H\u001B]8;;\u001B\\text")
+            emulator.processPendingUpdates()
+        }
+        composeTestRule.onRoot().performTouchInput {
+            advanceEventTime(1000)
+            click()
+        }
+        composeTestRule.runOnIdle {
+            assertEquals("The tap opened a link from another row", listOf(url), opened.toList())
+            assertEquals("The tap did not reach the question", before + 1, taps.size)
         }
     }
 

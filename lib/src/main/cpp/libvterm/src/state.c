@@ -502,6 +502,10 @@ static int on_text(const char bytes[], size_t len, void *user)
     }
   }
 
+  state->text_end = state->pos;
+  if(state->at_phantom)
+    state->text_end.col = THISROWWIDTH(state);
+
   updatecursor(state, &oldpos, 0);
 
 #ifdef DEBUG
@@ -2300,6 +2304,16 @@ void vterm_state_get_cursorpos(const VTermState *state, VTermPos *cursorpos)
 int vterm_state_is_at_phantom(const VTermState *state)
 {
   return state->at_phantom;
+}
+
+void vterm_state_get_text_end(const VTermState *state, VTermPos *pos)
+{
+  *pos = state->text_end;
+}
+
+void vterm_state_set_text_end(VTermState *state, VTermPos pos)
+{
+  state->text_end = pos;
 }
 
 void vterm_state_set_callbacks(VTermState *state, const VTermStateCallbacks *callbacks, void *user)
