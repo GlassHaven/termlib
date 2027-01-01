@@ -1,9 +1,13 @@
 package org.connectbot.terminal
 
+import android.os.Looper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows
+import java.time.Duration
 
 /**
  * #749: fast scroll up/down corrupts the model buffer (permanent row
@@ -121,5 +125,90 @@ class ScrollDamageCoalescingTest {
         assertEquals("line-004", texts[0])
         assertEquals("BOTTOM-REDRAW", texts[23])
         assertNoCol0Shift(texts)
+    }
+
+    @Test
+    fun `sustained 16ms-paced primary-screen output emits progressive real-time snapshots instead of starving (#928)`() {
+        val e = TerminalEmulatorFactory.create(initialRows = 24, initialCols = 80) as TerminalEmulatorImpl
+        fillScreen(e)
+        val initialSeq = e.snapshot.value.sequenceNumber
+        val mainShadowLooper = Shadows.shadowOf(Looper.getMainLooper())
+
+        // Simulate EmulatorWriteBuffer draining two 80-line slices per 16 ms frame
+        // across 400 ms (25 frames) of continuous local `cat` / `jq` output.
+        var nextLine = 25
+        val intermediateBottomLines = mutableListOf<String>()
+        repeat(25) {
+            repeat(2) {
+                val chunk = buildString {
+                    repeat(80) {
+                        append("\r\nburst-line-%05d".format(nextLine++))
+                    }
+                }.toByteArray()
+                e.writeInput(chunk)
+            }
+            mainShadowLooper.idleFor(Duration.ofMillis(16))
+            val snap = e.snapshot.value
+            if (snap.sequenceNumber > initialSeq) {
+                val bottom = snap.lines.last().text.trimEnd()
+                if (intermediateBottomLines.lastOrNull() != bottom) {
+                    intermediateBottomLines.add(bottom)
+                }
+            }
+        }
+
+        // Must emit progressive intermediate frames during the stream (not 0 frames
+        // until the command finishes), while still coalescing sub-64ms slice bursts.
+        assertTrue(
+            "expected >= 3 progressive live snapshots during 400 ms primary-screen stream, got ${intermediateBottomLines.size}: $intermediateBottomLines",
+            intermediateBottomLines.size >= 3,
+        )
+
+        // Once the stream goes quiet, the final tail flushes cleanly.
+        mainShadowLooper.idleFor(Duration.ofMillis(200))
+        val finalBottom = e.snapshot.value.lines.last().text.trimEnd()
+        assertEquals("burst-line-%05d".format(nextLine - 1), finalBottom)
+    }
+
+    @Test
+    fun `alt-screen scroll burst coalesces 120ms mid-dump pause and still flushes at maxHold cap under continuous stream`() {
+        val e = TerminalEmulatorFactory.create(initialRows = 24, initialCols = 80) as TerminalEmulatorImpl
+        val mainShadowLooper = Shadows.shadowOf(Looper.getMainLooper())
+        e.writeInput("\u001b[?1049hinitial-alt".toByteArray())
+        settle(e)
+        mainShadowLooper.idle()
+
+        fun altScreenRedrawPacket(tag: Int): ByteArray = buildString {
+            append("\u001b[H")
+            for (r in 1..24) {
+                append("alt-%04d-row-%02d%-40s".format(tag, r, ""))
+                if (r < 24) append("\r\n")
+            }
+        }.toByteArray()
+
+        // 7 full-screen alt-screen redraw packets spaced by 5 ms (= 168 damaged rows >= 6 * 24 high-velocity threshold)
+        repeat(7) { step ->
+            e.writeInput(altScreenRedrawPacket(step + 1))
+            if (step < 6) mainShadowLooper.idleFor(Duration.ofMillis(5))
+        }
+        val seqOnceHighVelocityArmed = e.snapshot.value.sequenceNumber
+
+        // A subsequent packet + 120 ms mid-dump pause (< 160 ms high-velocity quiet window)
+        // must hold intermediate torn frames.
+        e.writeInput(altScreenRedrawPacket(99))
+        mainShadowLooper.idleFor(Duration.ofMillis(120))
+        assertEquals("120 ms mid-dump pause on alt-screen should remain coalesced", seqOnceHighVelocityArmed, e.snapshot.value.sequenceNumber)
+
+        // Even if packets keep arriving every 50 ms past SCROLL_BURST_HIGH_VELOCITY_MAX_HOLD_MS (2400 ms),
+        // the max-hold cap must actually emit a snapshot instead of being re-armed before the posted flush runs.
+        var capFlushedDuringStream = false
+        repeat(60) { step ->
+            e.writeInput(altScreenRedrawPacket(step + 100))
+            mainShadowLooper.idleFor(Duration.ofMillis(50))
+            if (e.snapshot.value.sequenceNumber > seqOnceHighVelocityArmed) {
+                capFlushedDuringStream = true
+            }
+        }
+        assertTrue("alt-screen max-hold cap must flush a snapshot even under continuous 50 ms input", capFlushedDuringStream)
     }
 }

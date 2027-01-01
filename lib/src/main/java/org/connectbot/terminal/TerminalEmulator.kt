@@ -807,12 +807,14 @@ internal class TerminalEmulatorImpl(
     private var altResizeBurstListenUntilMs = 0L
     private var altResizeHoldStartMs = 0L
     private var altResizeCoalescingActive = false
+    private var altResizeFlushPending = false
     private val altResizeSettleRunnable = Runnable {
         val shouldFlush = synchronized(damageLock) {
             if (!altResizeCoalescingActive) {
                 false
             } else {
                 altResizeCoalescingActive = false
+                altResizeFlushPending = false
                 altResizeHoldStartMs = 0L
                 altResizeBurstListenUntilMs = 0L
                 true
@@ -825,19 +827,24 @@ internal class TerminalEmulatorImpl(
 
     // Automatic rapid scroll-flood coalescing: even when no local resize() fired
     // (e.g. tmux window-size=latest resizing a shared window on tab focus, or a
-    // primary-screen CLI TUI reprinting thousands of lines), coalesce multi-screen
-    // scroll floods (>= 2 * rows within SCROLL_BURST_DETECTION_WINDOW_MS) into a
-    // quiet-window snapshot emission bounded by SCROLL_BURST_MAX_HOLD_MS.
+    // primary-screen CLI command streaming output), coalesce multi-screen scroll
+    // floods (>= 2 * rows within SCROLL_BURST_DETECTION_WINDOW_MS) into a bounded
+    // hold window. Primary screen uses a short progressive-paint cap (#928) so
+    // sustained local `cat`/`jq` bursts render smoothly in real time (~15 fps),
+    // while alt-screen TUI floods keep the longer quiet/hold window to avoid
+    // flashing half-redrawn frames.
     private var scrollBurstWindowStartMs = 0L
     private var scrollBurstWindowRows = 0
     private var scrollBurstHoldStartMs = 0L
     private var scrollBurstCoalescingActive = false
+    private var scrollBurstFlushPending = false
     private val scrollBurstSettleRunnable = Runnable {
         val shouldFlush = synchronized(damageLock) {
             if (!scrollBurstCoalescingActive) {
                 false
             } else {
                 scrollBurstCoalescingActive = false
+                scrollBurstFlushPending = false
                 scrollBurstHoldStartMs = 0L
                 scrollBurstWindowRows = 0
                 scrollBurstWindowStartMs = 0L
@@ -986,13 +993,11 @@ internal class TerminalEmulatorImpl(
     }
 
     private fun noteAltResizeInputBurst() {
-        var flushCapHit = false
         synchronized(damageLock) {
             val now = SystemClock.uptimeMillis()
-            if (extendScrollBurstHoldLocked(now)) {
-                flushCapHit = true
-            }
+            extendScrollBurstHoldLocked(now)
             if (!altScreenActive) return@synchronized
+            if (altResizeFlushPending) return@synchronized
             if (!altResizeCoalescingActive && now > altResizeBurstListenUntilMs) return@synchronized
             if (!altResizeCoalescingActive) {
                 altResizeCoalescingActive = true
@@ -1004,21 +1009,31 @@ internal class TerminalEmulatorImpl(
             altResizeBurstListenUntilMs = now + quietMs
             if (now - altResizeHoldStartMs >= maxHoldMs) {
                 altResizeCoalescingActive = false
-                altResizeHoldStartMs = now
+                altResizeFlushPending = true
+                altResizeHoldStartMs = 0L
                 handler.removeCallbacks(altResizeSettleRunnable)
-                flushCapHit = true
+                requestProcessPendingUpdatesLocked()
             } else {
                 handler.removeCallbacks(altResizeSettleRunnable)
                 handler.postDelayed(altResizeSettleRunnable, quietMs)
             }
         }
-        if (flushCapHit) {
-            handler.post { processScheduledPendingUpdates() }
-        }
+    }
+
+    private fun scrollBurstQuietMsLocked(): Long {
+        if (!altScreenActive) return SCROLL_BURST_PRIMARY_QUIET_MS
+        val highVelocity = scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)
+        return if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_QUIET_MS else SCROLL_BURST_QUIET_MS
+    }
+
+    private fun scrollBurstMaxHoldMsLocked(): Long {
+        if (!altScreenActive) return SCROLL_BURST_PRIMARY_MAX_HOLD_MS
+        val highVelocity = scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)
+        return if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_MAX_HOLD_MS else SCROLL_BURST_MAX_HOLD_MS
     }
 
     private fun noteRapidScrollRowsLocked(scrolledRows: Int) {
-        if (scrolledRows <= 0) return
+        if (scrolledRows <= 0 || scrollBurstFlushPending) return
         val now = SystemClock.uptimeMillis()
         if (scrollBurstCoalescingActive) {
             scrollBurstWindowRows += scrolledRows
@@ -1035,11 +1050,7 @@ internal class TerminalEmulatorImpl(
         if (scrollBurstWindowRows >= threshold) {
             scrollBurstCoalescingActive = true
             scrollBurstHoldStartMs = now
-            val quietMs = if (scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)) {
-                SCROLL_BURST_HIGH_VELOCITY_QUIET_MS
-            } else {
-                SCROLL_BURST_QUIET_MS
-            }
+            val quietMs = scrollBurstQuietMsLocked()
             handler.removeCallbacks(scrollBurstSettleRunnable)
             handler.postDelayed(scrollBurstSettleRunnable, quietMs)
         }
@@ -1047,15 +1058,16 @@ internal class TerminalEmulatorImpl(
 
     private fun extendScrollBurstHoldLocked(now: Long): Boolean {
         if (!scrollBurstCoalescingActive) return false
-        val highVelocity = scrollBurstWindowRows >= (rows * 6).coerceAtLeast(32)
-        val maxHoldMs = if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_MAX_HOLD_MS else SCROLL_BURST_MAX_HOLD_MS
-        val quietMs = if (highVelocity) SCROLL_BURST_HIGH_VELOCITY_QUIET_MS else SCROLL_BURST_QUIET_MS
+        val maxHoldMs = scrollBurstMaxHoldMsLocked()
+        val quietMs = scrollBurstQuietMsLocked()
         if (now - scrollBurstHoldStartMs >= maxHoldMs) {
             scrollBurstCoalescingActive = false
+            scrollBurstFlushPending = true
             scrollBurstHoldStartMs = 0L
             scrollBurstWindowRows = 0
             scrollBurstWindowStartMs = 0L
             handler.removeCallbacks(scrollBurstSettleRunnable)
+            requestProcessPendingUpdatesLocked()
             return true
         }
         handler.removeCallbacks(scrollBurstSettleRunnable)
@@ -1099,6 +1111,7 @@ internal class TerminalEmulatorImpl(
                 resizeGeneration++
                 if (forUrlProbe) {
                     altResizeCoalescingActive = false
+                    altResizeFlushPending = false
                     altResizeHoldStartMs = 0L
                     altResizeBurstListenUntilMs = 0L
                     handler.removeCallbacks(altResizeSettleRunnable)
@@ -1109,6 +1122,7 @@ internal class TerminalEmulatorImpl(
                     // Compose does not paint an intermediate locally-cropped frame before
                     // the remote TUI / tmux SIGWINCH redraw arrives (#936).
                     altResizeCoalescingActive = true
+                    altResizeFlushPending = false
                     altResizeHoldStartMs = now
                     handler.removeCallbacks(altResizeSettleRunnable)
                     handler.postDelayed(altResizeSettleRunnable, ALT_RESIZE_INITIAL_LATCH_MS)
@@ -1629,6 +1643,7 @@ internal class TerminalEmulatorImpl(
                             altScreenActive = value.value
                             if (!value.value) {
                                 altResizeCoalescingActive = false
+                                altResizeFlushPending = false
                                 altResizeHoldStartMs = 0L
                                 altResizeBurstListenUntilMs = 0L
                                 handler.removeCallbacks(altResizeSettleRunnable)
@@ -2308,6 +2323,7 @@ internal class TerminalEmulatorImpl(
                 altResizeHoldStartMs = 0L
                 handler.removeCallbacks(altResizeSettleRunnable)
             }
+            altResizeFlushPending = false
             if (scrollBurstCoalescingActive) {
                 scrollBurstCoalescingActive = false
                 scrollBurstHoldStartMs = 0L
@@ -2315,6 +2331,7 @@ internal class TerminalEmulatorImpl(
                 scrollBurstWindowStartMs = 0L
                 handler.removeCallbacks(scrollBurstSettleRunnable)
             }
+            scrollBurstFlushPending = false
         }
         // A frame callback posted before close() still fires: Choreographer
         // callbacks are not in the Handler queue that close() drains, and no
@@ -2369,6 +2386,8 @@ internal class TerminalEmulatorImpl(
                         movedRows = movedSegmentRows.toSet()
                         movedSegmentRows.clear()
                         damagePosted = false
+                        altResizeFlushPending = false
+                        scrollBurstFlushPending = false
                         needsUpdate = damageRegions.isNotEmpty() || segmentsToApply.isNotEmpty() || cursorMoved || propertyChanged
                         cursorMoved = false
                         propertyChanged = false
@@ -3004,6 +3023,8 @@ internal class TerminalEmulatorImpl(
         private const val ALT_RESIZE_QUIET_MS = 90L
         private const val ALT_RESIZE_MAX_HOLD_MS = 1_200L
         private const val SCROLL_BURST_DETECTION_WINDOW_MS = 80L
+        private const val SCROLL_BURST_PRIMARY_QUIET_MS = 32L
+        private const val SCROLL_BURST_PRIMARY_MAX_HOLD_MS = 64L
         private const val SCROLL_BURST_QUIET_MS = 90L
         private const val SCROLL_BURST_MAX_HOLD_MS = 1_200L
         private const val SCROLL_BURST_HIGH_VELOCITY_QUIET_MS = 160L
