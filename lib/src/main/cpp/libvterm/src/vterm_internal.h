@@ -53,6 +53,12 @@ struct VTermPen
   unsigned int baseline:2;
 };
 
+// Even a double-width line needs one addressable cell on a one-column screen.
+static inline int vterm_line_width(int cols, int doublewidth)
+{
+  return doublewidth && cols > 1 ? cols / 2 : cols;
+}
+
 struct VTermState
 {
   VTerm *vt;
@@ -94,7 +100,7 @@ struct VTermState
   /* Pre-shift soft-wrap flags for top-anchored rows pushed during scroll() */
   const unsigned char *pushed_softwrap;
   int pushed_softwrap_count;
-#define ROWWIDTH(state,row) ((state)->lineinfo[(row)].doublewidth ? ((state)->cols / 2) : (state)->cols)
+#define ROWWIDTH(state,row) vterm_line_width((state)->cols, (state)->lineinfo[(row)].doublewidth)
 #define THISROWWIDTH(state) ROWWIDTH(state, (state)->pos.row)
 
   /* Mouse state */

@@ -309,7 +309,7 @@ INTERNAL void vterm_state_setpen(VTermState *state, const long args[], int argco
 
     case 4: // Underline
       state->pen.underline = VTERM_UNDERLINE_SINGLE;
-      if(CSI_ARG_HAS_MORE(args[argi])) {
+      if(CSI_ARG_HAS_MORE(args[argi]) && argi + 1 < argcount) {
         argi++;
         switch(CSI_ARG(args[argi])) {
           case 0:
@@ -404,7 +404,7 @@ INTERNAL void vterm_state_setpen(VTermState *state, const long args[], int argco
       break;
 
     case 38: // Foreground colour alternative palette
-      if(argcount - argi < 1)
+      if(argcount - argi < 2)
         return;
       argi += 1 + lookup_colour(state, CSI_ARG(args[argi+1]), args+argi+2, argcount-argi-2, &state->pen.fg);
       setpenattr_col(state, VTERM_ATTR_FOREGROUND, state->pen.fg);
@@ -422,7 +422,7 @@ INTERNAL void vterm_state_setpen(VTermState *state, const long args[], int argco
       break;
 
     case 48: // Background colour alternative palette
-      if(argcount - argi < 1)
+      if(argcount - argi < 2)
         return;
       argi += 1 + lookup_colour(state, CSI_ARG(args[argi+1]), args+argi+2, argcount-argi-2, &state->pen.bg);
       setpenattr_col(state, VTERM_ATTR_BACKGROUND, state->pen.bg);
@@ -476,11 +476,13 @@ INTERNAL void vterm_state_setpen(VTermState *state, const long args[], int argco
     if(!done)
       DEBUG_LOG("libvterm: Unhandled CSI SGR %ld\n", arg);
 
-    while(CSI_ARG_HAS_MORE(args[argi++]));
+    while(argi < argcount && CSI_ARG_HAS_MORE(args[argi]))
+      argi++;
+    argi++;
   }
 }
 
-static int vterm_state_getpen_color(const VTermColor *col, int argi, long args[], int fg)
+static int vterm_state_getpen_color(const VTermColor *col, int argi, long args[], int argcount, int fg)
 {
     /* Do nothing if the given color is the default color */
     if (( fg && VTERM_COLOR_IS_DEFAULT_FG(col)) ||
@@ -492,23 +494,27 @@ static int vterm_state_getpen_color(const VTermColor *col, int argi, long args[]
     if (VTERM_COLOR_IS_INDEXED(col)) {
         const uint8_t idx = col->indexed.idx;
         if (idx < 8) {
-            args[argi++] = (idx + (fg ? 30 : 40));
+            if (argi < argcount)
+                args[argi++] = (idx + (fg ? 30 : 40));
         }
         else if (idx < 16) {
-            args[argi++] = (idx - 8 + (fg ? 90 : 100));
+            if (argi < argcount)
+                args[argi++] = (idx - 8 + (fg ? 90 : 100));
         }
-        else {
+        else if (argi <= argcount - 3) {
             args[argi++] = CSI_ARG_FLAG_MORE | (fg ? 38 : 48);
             args[argi++] = CSI_ARG_FLAG_MORE | 5;
             args[argi++] = idx;
         }
     }
     else if (VTERM_COLOR_IS_RGB(col)) {
-        args[argi++] = CSI_ARG_FLAG_MORE | (fg ? 38 : 48);
-        args[argi++] = CSI_ARG_FLAG_MORE | 2;
-        args[argi++] = CSI_ARG_FLAG_MORE | col->rgb.red;
-        args[argi++] = CSI_ARG_FLAG_MORE | col->rgb.green;
-        args[argi++] = col->rgb.blue;
+        if (argi <= argcount - 5) {
+            args[argi++] = CSI_ARG_FLAG_MORE | (fg ? 38 : 48);
+            args[argi++] = CSI_ARG_FLAG_MORE | 2;
+            args[argi++] = CSI_ARG_FLAG_MORE | col->rgb.red;
+            args[argi++] = CSI_ARG_FLAG_MORE | col->rgb.green;
+            args[argi++] = col->rgb.blue;
+        }
     }
     return argi;
 }
@@ -517,40 +523,43 @@ INTERNAL int vterm_state_getpen(VTermState *state, long args[], int argcount)
 {
   int argi = 0;
 
-  if(state->pen.bold)
+  if(argcount <= 0)
+    return 0;
+
+  if(state->pen.bold && argi < argcount)
     args[argi++] = 1;
 
-  if(state->pen.italic)
+  if(state->pen.italic && argi < argcount)
     args[argi++] = 3;
 
-  if(state->pen.underline == VTERM_UNDERLINE_SINGLE)
+  if(state->pen.underline == VTERM_UNDERLINE_SINGLE && argi < argcount)
     args[argi++] = 4;
-  if(state->pen.underline == VTERM_UNDERLINE_CURLY)
+  if(state->pen.underline == VTERM_UNDERLINE_CURLY && argi <= argcount - 2)
     args[argi++] = 4 | CSI_ARG_FLAG_MORE, args[argi++] = 3;
 
-  if(state->pen.blink)
+  if(state->pen.blink && argi < argcount)
     args[argi++] = 5;
 
-  if(state->pen.reverse)
+  if(state->pen.reverse && argi < argcount)
     args[argi++] = 7;
 
-  if(state->pen.conceal)
+  if(state->pen.conceal && argi < argcount)
     args[argi++] = 8;
 
-  if(state->pen.strike)
+  if(state->pen.strike && argi < argcount)
     args[argi++] = 9;
 
-  if(state->pen.font)
+  if(state->pen.font && argi < argcount)
     args[argi++] = 10 + state->pen.font;
 
-  if(state->pen.underline == VTERM_UNDERLINE_DOUBLE)
+  if(state->pen.underline == VTERM_UNDERLINE_DOUBLE && argi < argcount)
     args[argi++] = 21;
 
-  argi = vterm_state_getpen_color(&state->pen.fg, argi, args, true);
+  argi = vterm_state_getpen_color(&state->pen.fg, argi, args, argcount, true);
 
-  argi = vterm_state_getpen_color(&state->pen.bg, argi, args, false);
+  argi = vterm_state_getpen_color(&state->pen.bg, argi, args, argcount, false);
 
-  if(state->pen.small) {
+  if(state->pen.small && argi < argcount) {
     if(state->pen.baseline == VTERM_BASELINE_RAISE)
       args[argi++] = 73;
     else if(state->pen.baseline == VTERM_BASELINE_LOWER)

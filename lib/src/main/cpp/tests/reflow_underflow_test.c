@@ -5,6 +5,7 @@
  * continuation=1. resize_buffer's chain walk then decrements old_row to -1
  * and the reflow copy reads old_buffer[-old_cols] — heap underflow (#533).
  */
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include "vterm.h"
@@ -55,6 +56,40 @@ int main(void) {
   vterm_input_write(vt, "\x1b[5;9r", 6);
   vterm_set_size(vt, 3, 40);
   vterm_input_write(vt, "\x1b[5S\x1b[5T\x1b[3;1HX\nY", 17);
+  vterm_free(vt);
+
+  /* Wide-glyph REP at right margin, invalid UTF-8 lead at buffer boundary,
+   * DECRC after shrink, 1-col double-width line with IRM, ESC+NUL/LF in OSC,
+   * SGR 38/48 at max CSI args, DECSLRM past right edge, INT_MIN vterm_scroll_rect,
+   * off-screen RI rect_clip, and vterm_state_place_image bounds under ASan. */
+  vt = vterm_new(24, 80);
+  vterm_set_utf8(vt, 1);
+  screen = vterm_obtain_screen(vt);
+  vterm_screen_set_damage_merge(screen, VTERM_DAMAGE_SCROLL);
+  vterm_screen_set_callbacks(screen, &cbs, NULL);
+  vterm_screen_reset(screen, 1);
+  vterm_input_write(vt, "\x1b[24;78H\xe4\xb8\x80\x1b[b", 14);
+  char ubuf[4097];
+  memset(ubuf, 'a', sizeof ubuf);
+  ubuf[4095] = (char)0xC3;
+  ubuf[4096] = 'Z';
+  vterm_input_write(vt, ubuf, sizeof ubuf);
+  vterm_input_write(vt, "\x1b[24;80H\x1b" "7", 10);
+  vterm_set_size(vt, 3, 10);
+  vterm_input_write(vt, "\x1b" "8x", 3);
+  vterm_set_size(vt, 3, 1);
+  vterm_input_write(vt, "\x1b[4h\x1b[3;0s\xef\xb8\x8f\x1b[?69l\x1b[2;9999;2h\x1b#6\x1b[;ra", 38);
+  vterm_set_size(vt, 24, 80);
+  vterm_input_write(vt, "\x1b]99;abc\x1b\x00\\\x1b]2;title\x1b\n\\ok", 25);
+  vterm_input_write(vt, "\x1b[0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0m\x1b[38m\x1b[48m", 44);
+  vterm_input_write(vt, "\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;38m\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;48m", 70);
+  vterm_input_write(vt, "\x1b[?69h\x1b[81s\x1b[?6hx", 17);
+  vterm_input_write(vt, "ABCDEFGH\x1b[1;5H\x1b[2147483646X\x1b[5;5H\x1b[2147483646B\x1b[2147483646C", 59);
+  for(int i = 0; i < 30; i++)
+    vterm_input_write(vt, "\x1b[1;1H\x1bM", 8);
+  vterm_input_write(vt, "\x1bP$q\xff\x80m\x1b\\", 9);
+  vterm_state_place_image(vterm_obtain_state(vt), 2, 1000000, 1);
+  vterm_state_place_image(vterm_obtain_state(vt), -1, 5, 1);
   vterm_free(vt);
 
   fprintf(stderr, "no crash\n");

@@ -178,8 +178,14 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
   if(!cell)
     return 0;
 
+  int width = info->width;
+  if(width < 1)
+    return 0;
+  if(width > screen->cols - pos.col)
+    width = screen->cols - pos.col;
+
   int damage_start_col = pos.col;
-  int end_col = pos.col + info->width;
+  int end_col = pos.col + width;
   if(end_col > screen->cols)
     end_col = screen->cols;
   int damage_end_col = end_col;
@@ -207,7 +213,7 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
       (color->rgb.red << 16) | (color->rgb.green << 8) | color->rgb.blue;
   }
 
-  for(int col = 1; col < info->width && (pos.col + col) < screen->cols; col++)
+  for(int col = 1; col < width && (pos.col + col) < screen->cols; col++)
     getcell(screen, pos.row, pos.col + col)->chars[0] = (uint32_t)-1;
 
   /* Overwriting the left half of a wide glyph leaves an orphaned continuation
@@ -256,6 +262,16 @@ static int moverect_internal(VTermRect dest, VTermRect src, void *user)
 {
   VTermScreen *screen = user;
 
+  int cols = src.end_col - src.start_col;
+  int downward = src.start_row - dest.start_row;
+
+  if(cols <= 0 || src.end_row <= src.start_row ||
+     dest.start_row < 0 || dest.end_row > screen->rows ||
+     dest.start_col < 0 || dest.end_col > screen->cols ||
+     src.start_row < 0 || src.end_row > screen->rows ||
+     src.start_col < 0 || src.end_col > screen->cols)
+    return 0;
+
   if(screen->callbacks && (screen->callbacks->sb_pushline_sr || screen->callbacks->sb_pushline) &&
      dest.start_row == 0 && dest.start_col == 0 &&        // starts top-left corner
      dest.end_col == screen->cols &&                      // full width
@@ -268,9 +284,6 @@ static int moverect_internal(VTermRect dest, VTermRect src, void *user)
       sb_pushline_from_row(screen, row, soft_wrapped, src.end_row);
     }
   }
-
-  int cols = src.end_col - src.start_col;
-  int downward = src.start_row - dest.start_row;
 
   int init_row, test_row, inc_row;
   if(downward < 0) {
@@ -340,6 +353,17 @@ static int erase_internal(VTermRect rect, int selective, void *user)
 {
   VTermScreen *screen = user;
 
+  if(rect.start_row < 0)
+    rect.start_row = 0;
+  if(rect.end_row > screen->rows)
+    rect.end_row = screen->rows;
+  if(rect.start_col < 0)
+    rect.start_col = 0;
+  if(rect.end_col > screen->cols)
+    rect.end_col = screen->cols;
+  if(rect.start_row >= rect.end_row || rect.start_col >= rect.end_col)
+    return 1;
+
   for(int row = rect.start_row; row < screen->state->rows && row < rect.end_row; row++) {
     const VTermLineInfo *info = vterm_state_get_lineinfo(screen->state, row);
 
@@ -367,6 +391,8 @@ static int erase_internal(VTermRect rect, int selective, void *user)
 
     for(int col = rect.start_col; col < rect.end_col; col++) {
       ScreenCell *cell = getcell(screen, row, col);
+      if(!cell)
+        continue;
 
       if(selective && cell->pen.protected_cell)
         continue;
@@ -415,6 +441,21 @@ static int scrollrect(VTermRect rect, int downward, int rightward, void *user)
 {
   VTermScreen *screen = user;
 
+  int height = rect.end_row - rect.start_row;
+  int width  = rect.end_col - rect.start_col;
+  if(height <= 0 || width <= 0)
+    return 1;
+
+  if(downward > height)
+    downward = height;
+  else if(downward < -height)
+    downward = -height;
+
+  if(rightward > width)
+    rightward = width;
+  else if(rightward < -width)
+    rightward = -width;
+
   /* Inline images (#583): they anchor to cells, so they move with the scroll. */
   if(screen->callbacks && screen->callbacks->scroll)
     screen->callbacks->scroll(rect, downward, rightward, screen->cbdata);
@@ -443,9 +484,22 @@ static int scrollrect(VTermRect rect, int downward, int rightward, void *user)
   }
   else if(rect_equal(&screen->pending_scrollrect, &rect) &&
      ((screen->pending_scroll_downward  == 0 && downward  == 0) ||
-      (screen->pending_scroll_rightward == 0 && rightward == 0))) {
+      (screen->pending_scroll_rightward == 0 && rightward == 0)) &&
+     !((screen->pending_scroll_downward >= height && downward < 0) ||
+       (screen->pending_scroll_downward <= -height && downward > 0) ||
+       (screen->pending_scroll_rightward >= width && rightward < 0) ||
+       (screen->pending_scroll_rightward <= -width && rightward > 0))) {
     screen->pending_scroll_downward  += downward;
+    if(screen->pending_scroll_downward > height)
+      screen->pending_scroll_downward = height;
+    else if(screen->pending_scroll_downward < -height)
+      screen->pending_scroll_downward = -height;
+
     screen->pending_scroll_rightward += rightward;
+    if(screen->pending_scroll_rightward > width)
+      screen->pending_scroll_rightward = width;
+    else if(screen->pending_scroll_rightward < -width)
+      screen->pending_scroll_rightward = -width;
   }
   else {
     vterm_screen_flush_damage(screen);
@@ -1099,9 +1153,12 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
         break;
 
       VTermPos pos = { .row = new_row };
-      for(pos.col = 0; pos.col < new_cols; pos.col += screen->sb_buffer[pos.col].width) {
+      for(pos.col = 0; pos.col < new_cols; ) {
         VTermScreenCell *src = &screen->sb_buffer[pos.col];
         ScreenCell *dst = &new_buffer[pos.row * new_cols + pos.col];
+        int step = src->width;
+        if(step < 1)
+          step = 1;
 
         for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
           dst->chars[i] = src->chars[i];
@@ -1129,6 +1186,8 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
         if(src->width == 2 && pos.col < (new_cols-1))
           (dst + 1)->chars[0] = (uint32_t) -1;
+
+        pos.col += step;
       }
       for( ; pos.col < new_cols; pos.col++)
         clearcell(screen, &new_buffer[pos.row * new_cols + pos.col]);
@@ -1265,6 +1324,10 @@ static int resize(int new_rows, int new_cols, VTermStateFields *fields, void *us
     screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * new_cols);
   }
 
+  /* Discard pending damage/scroll coordinates from the old dimensions. */
+  screen->pending_scrollrect.start_row = -1;
+  screen->damaged.start_row = -1;
+
   /* TODO: Maaaaybe we can optimise this if there's no reflow happening */
   damagescreen(screen);
 
@@ -1290,12 +1353,12 @@ static int setlineinfo(int row, const VTermLineInfo *newinfo, const VTermLineInf
       .start_row = row,
       .end_row   = row + 1,
       .start_col = 0,
-      .end_col   = newinfo->doublewidth ? screen->cols / 2 : screen->cols,
+      .end_col   = vterm_line_width(screen->cols, newinfo->doublewidth),
     };
     damagerect(screen, rect);
 
-    if(newinfo->doublewidth) {
-      rect.start_col = screen->cols / 2;
+    if(rect.end_col < screen->cols) {
+      rect.start_col = rect.end_col;
       rect.end_col   = screen->cols;
 
       erase_internal(rect, 0, user);
@@ -1405,9 +1468,16 @@ static size_t _get_chars(const VTermScreen *screen, const int utf8, void *buffer
       outpos++;                                            \
   }
 
-  for(int row = rect.start_row; row < rect.end_row; row++) {
-    for(int col = rect.start_col; col < rect.end_col; col++) {
+  int start_row = rect.start_row < 0 ? 0 : rect.start_row;
+  int end_row   = rect.end_row > screen->rows ? screen->rows : rect.end_row;
+  int start_col = rect.start_col < 0 ? 0 : rect.start_col;
+  int end_col   = rect.end_col > screen->cols ? screen->cols : rect.end_col;
+
+  for(int row = start_row; row < end_row; row++) {
+    for(int col = start_col; col < end_col; col++) {
       ScreenCell *cell = getcell(screen, row, col);
+      if(!cell)
+        continue;
 
       if(cell->chars[0] == 0)
         // Erased cell, might need a space
@@ -1426,7 +1496,7 @@ static size_t _get_chars(const VTermScreen *screen, const int utf8, void *buffer
       }
     }
 
-    if(row < rect.end_row - 1) {
+    if(row < end_row - 1) {
       PUT(UNICODE_LINEFEED);
       padding = 0;
     }
@@ -1495,10 +1565,15 @@ int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCe
 
 int vterm_screen_is_eol(const VTermScreen *screen, VTermPos pos)
 {
+  if(pos.row < 0 || pos.row >= screen->rows)
+    return 1;
+  if(pos.col < 0)
+    pos.col = 0;
+
   /* This cell is EOL if this and every cell to the right is black */
   for(; pos.col < screen->cols; pos.col++) {
     ScreenCell *cell = getcell(screen, pos.row, pos.col);
-    if(cell->chars[0] != 0)
+    if(cell && cell->chars[0] != 0)
       return 0;
   }
 
@@ -1614,26 +1689,31 @@ static int attrs_differ(VTermAttrMask attrs, ScreenCell *a, ScreenCell *b)
 int vterm_screen_get_attrs_extent(const VTermScreen *screen, VTermRect *extent, VTermPos pos, VTermAttrMask attrs)
 {
   ScreenCell *target = getcell(screen, pos.row, pos.col);
+  if(!target)
+    return 0;
 
-  // TODO: bounds check
   extent->start_row = pos.row;
   extent->end_row   = pos.row + 1;
 
   if(extent->start_col < 0)
     extent->start_col = 0;
-  if(extent->end_col < 0)
+  if(extent->end_col < 0 || extent->end_col > screen->cols)
     extent->end_col = screen->cols;
 
   int col;
 
-  for(col = pos.col - 1; col >= extent->start_col; col--)
-    if(attrs_differ(attrs, target, getcell(screen, pos.row, col)))
+  for(col = pos.col - 1; col >= extent->start_col; col--) {
+    ScreenCell *cell = getcell(screen, pos.row, col);
+    if(!cell || attrs_differ(attrs, target, cell))
       break;
+  }
   extent->start_col = col + 1;
 
-  for(col = pos.col + 1; col < extent->end_col; col++)
-    if(attrs_differ(attrs, target, getcell(screen, pos.row, col)))
+  for(col = pos.col + 1; col < extent->end_col; col++) {
+    ScreenCell *cell = getcell(screen, pos.row, col);
+    if(!cell || attrs_differ(attrs, target, cell))
       break;
+  }
   extent->end_col = col - 1;
 
   return 1;

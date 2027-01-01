@@ -157,10 +157,12 @@ INTERNAL void vterm_push_output_bytes(VTerm *vt, const char *bytes, size_t len)
 
 INTERNAL void vterm_push_output_vsprintf(VTerm *vt, const char *format, va_list args)
 {
-  size_t len = vsnprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+  int len = vsnprintf(vt->tmpbuffer, vt->tmpbuffer_len,
       format, args);
+  if(len < 0 || (size_t)len >= vt->tmpbuffer_len)
+    return;
 
-  vterm_push_output_bytes(vt, vt->tmpbuffer, len);
+  vterm_push_output_bytes(vt, vt->tmpbuffer, (size_t)len);
 }
 
 INTERNAL void vterm_push_output_sprintf(VTerm *vt, const char *format, ...)
@@ -313,8 +315,12 @@ void vterm_scroll_rect(VTermRect rect,
   VTermRect src;
   VTermRect dest;
 
-  if(abs(downward)  >= rect.end_row - rect.start_row ||
-     abs(rightward) >= rect.end_col - rect.start_col) {
+  int height = rect.end_row - rect.start_row;
+  int width  = rect.end_col - rect.start_col;
+
+  if(height <= 0 || width <= 0 ||
+     downward >= height || downward <= -height ||
+     rightward >= width || rightward <= -width) {
     /* Scroll more than area; just erase the lot */
     (*eraserect)(rect, 0, user);
     return;
